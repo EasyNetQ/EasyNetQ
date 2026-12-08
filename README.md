@@ -25,7 +25,7 @@ Initial development was sponsored by travel industry experts [15below](http://15
 
 | Line | Branch | Status | Docs |
 |------|--------|--------|------|
-| 9.x | `master` | Beta (`9.0.0-beta.1`), main line for new work | [Release notes and migration guide](docs/MIGRATION-9.md) |
+| 9.x | `master` | Beta ([latest](https://www.nuget.org/packages/EasyNetQ/absoluteLatest)), main line for new work | [Release notes and migration guide](docs/MIGRATION-9.md) |
 | 8.x | [`8.x`](https://github.com/EasyNetQ/EasyNetQ/tree/8.x) | Stable (`8.1.x`), maintenance: bug fixes only | [Wiki](https://github.com/EasyNetQ/EasyNetQ/wiki/Introduction) |
 
 Target 8.x fixes at the `8.x` branch; everything else at `master`.
