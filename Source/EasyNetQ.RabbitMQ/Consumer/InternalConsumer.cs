@@ -111,6 +111,7 @@ public class InternalConsumer : IInternalConsumer
     private volatile bool disposed;
     private IChannel? channel;
     private ushort? channelPrefetchCount;
+    private bool consumeOutcomeUnknown;
 
     /// <summary>
     ///     Creates InternalConsumer
@@ -140,18 +141,16 @@ public class InternalConsumer : IInternalConsumer
             if (IsChannelClosedWithSoftError(channel))
             {
                 logger.ChannelShutdownWithSoftError();
-
-                foreach (var consumer in consumers.Values)
-                {
-                    consumer.ConsumerCancelled -= AsyncBasicConsumerOnConsumerCancelled;
-                    await consumer.DisposeAsync();
-                }
-
-                consumers.Clear();
-                channel.ChannelShutdownAsync -= OnChannelShutdownAsync;
-                await channel.DisposeAsync();
-                channel = null;
+                await DisposeChannelAsync();
             }
+            else if (consumeOutcomeUnknown)
+            {
+                // The broker may have registered the consumer: reusing its tag on the same channel closes the whole connection
+                logger.ChannelRecreatedAfterFailedConsume();
+                await DisposeChannelAsync();
+            }
+
+            consumeOutcomeUnknown = false;
 
             if (channel == null)
             {
@@ -196,16 +195,16 @@ public class InternalConsumer : IInternalConsumer
                     continue;
                 }
 
+                var consumer = new AsyncBasicConsumer(
+                    logger,
+                    channel,
+                    queue,
+                    perQueueConfiguration.AutoAck,
+                    eventBus,
+                    perQueueConfiguration.Context
+                );
                 try
                 {
-                    var consumer = new AsyncBasicConsumer(
-                        logger,
-                        channel,
-                        queue,
-                        perQueueConfiguration.AutoAck,
-                        eventBus,
-                        perQueueConfiguration.Context
-                    );
                     // Non-global qos applies to consumers started after it, so each queue keeps its own prefetch on the shared channel
                     var prefetchCount = perQueueConfiguration.PrefetchCount ?? configuration.PrefetchCount;
                     if (channelPrefetchCount != prefetchCount)
@@ -237,9 +236,15 @@ public class InternalConsumer : IInternalConsumer
                 {
                     logger.FailedToDeclareConsumer(exception, queue.Name);
 
+                    consumer.ConsumerCancelled -= AsyncBasicConsumerOnConsumerCancelled;
+                    await consumer.DisposeAsync();
                     failedQueues.Add(queue);
+                    consumeOutcomeUnknown |= channel.IsOpen;
                 }
             }
+
+            if (consumeOutcomeUnknown)
+                RaiseChannelFaulted();
 
             return new InternalConsumerStatus(startedQueues, activeQueues, failedQueues);
         }
@@ -283,11 +288,17 @@ public class InternalConsumer : IInternalConsumer
 
     private Task OnChannelShutdownAsync(object? sender, ShutdownEventArgs args)
     {
-        // Detach from the client's event-dispatch loop before restarting: the restart disposes this channel,
-        // which must not happen from inside its own shutdown callback
-        if (!disposed && IsSoftErrorCode(args.ReplyCode) && ChannelFaultedAsync is { } channelFaulted)
-            _ = Task.Run(() => channelFaulted.Invoke(this, new AsyncEventArgs()));
+        if (IsSoftErrorCode(args.ReplyCode))
+            RaiseChannelFaulted();
         return Task.CompletedTask;
+    }
+
+    private void RaiseChannelFaulted()
+    {
+        // Detached: the restart disposes the channel, which must not happen from inside its own shutdown callback,
+        // and takes the mutex, which a failed start still holds
+        if (!disposed && ChannelFaultedAsync is { } channelFaulted)
+            _ = Task.Run(() => channelFaulted.Invoke(this, new AsyncEventArgs()));
     }
 
     public virtual async ValueTask DisposeAsync()
@@ -298,29 +309,35 @@ public class InternalConsumer : IInternalConsumer
 
         using (await mutex.AcquireAsync())
         {
-            // No basic.cancel here: closing the channel cancels its consumers and requeues their unacked messages at once,
-            // while cancelling first lets a waiting single active consumer take over before those messages are back
+            await DisposeChannelAsync();
+        }
+    }
+
+    private async Task DisposeChannelAsync()
+    {
+        // No basic.cancel here: closing the channel cancels its consumers and requeues their unacked messages at once,
+        // while cancelling first lets a waiting single active consumer take over before those messages are back
+        foreach (var consumer in consumers.Values)
+        {
+            consumer.ConsumerCancelled -= AsyncBasicConsumerOnConsumerCancelled;
+            await consumer.DisposeAsync();
+        }
+
+        // Closing the channel requeues the messages of the handlers that are still running: another consumer could
+        // get them while they are being handled, and their acks would fail. RabbitMQ.Client waits for these handlers
+        // only after closing the channel, so they are waited for here first. A closed channel has requeued them already
+        if (channel is { IsOpen: true })
+        {
             foreach (var consumer in consumers.Values)
-            {
-                consumer.ConsumerCancelled -= AsyncBasicConsumerOnConsumerCancelled;
-                await consumer.DisposeAsync();
-            }
+                await consumer.WaitForRunningHandlersAsync();
+        }
 
-            // Closing the channel requeues the messages of the handlers that are still running: another consumer could
-            // get them while they are being handled, and their acks would fail. RabbitMQ.Client waits for these handlers
-            // only after closing the channel, so they are waited for here first. A closed channel has requeued them already
-            if (channel is { IsOpen: true })
-            {
-                foreach (var consumer in consumers.Values)
-                    await consumer.WaitForRunningHandlersAsync();
-            }
-
-            consumers.Clear();
-            if (channel != null)
-            {
-                channel.ChannelShutdownAsync -= OnChannelShutdownAsync;
-                await channel.DisposeAsync();
-            }
+        consumers.Clear();
+        if (channel != null)
+        {
+            channel.ChannelShutdownAsync -= OnChannelShutdownAsync;
+            await channel.DisposeAsync();
+            channel = null;
         }
     }
 
@@ -335,8 +352,11 @@ public class InternalConsumer : IInternalConsumer
         IReadOnlyCollection<Queue> active;
         using (await mutex.AcquireAsync().ConfigureAwait(false))
         {
-            if (sender is AsyncBasicConsumer consumer && consumers.Remove(consumer.Queue.Name))
+            if (sender is AsyncBasicConsumer consumer
+                && consumers.TryGetValue(consumer.Queue.Name, out var current)
+                && ReferenceEquals(current, consumer))
             {
+                consumers.Remove(consumer.Queue.Name);
                 consumer.ConsumerCancelled -= AsyncBasicConsumerOnConsumerCancelled;
                 cancelled = consumer.Queue;
                 active = consumers.Select(x => x.Value.Queue).ToList();
