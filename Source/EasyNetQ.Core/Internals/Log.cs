@@ -89,6 +89,9 @@ internal static partial class Log
     [LoggerMessage(308, LogLevel.Error, "Unexpected exception when attempting to ACK or NACK, consumerTag={ConsumerTag}, deliveryTag={DeliveryTag}, queue={Queue}")]
     public static partial void UnexpectedExceptionOnAckOrNack(this ILogger logger, Exception exception, string consumerTag, ulong deliveryTag, string queue);
 
+    [LoggerMessage(310, LogLevel.Information, "Channel will be recreated because the outcome of a failed consume is unknown")]
+    public static partial void ChannelRecreatedAfterFailedConsume(this ILogger logger);
+
     #endregion
 
     #region Producer / advanced bus (400-499)
