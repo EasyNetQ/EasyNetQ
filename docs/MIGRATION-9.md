@@ -1,10 +1,9 @@
 # EasyNetQ 9.0: release notes, design direction and migration guide
 
-9.0 is in beta ([latest on nuget.org](https://www.nuget.org/packages/EasyNetQ/absoluteLatest)) and is the main line
-on `master`; 8.x gets bug fixes on the `8.x` branch. This document tracks the changes until 9.0 ships. Sections:
+9.x is the main line on `master`; 8.x gets bug fixes on the `8.x` branch. Sections:
 [Highlights](#highlights), [Design direction](#design-direction), [Performance](#performance),
 [Upgrading from 8.x](#upgrade-in-five-steps), [What v9 adds](#what-v9-adds-in-detail),
-[Known gaps before 9.0](#known-gaps-before-90).
+[Known gaps](#known-gaps).
 
 ## Highlights
 
@@ -40,7 +39,7 @@ v9 is a rewrite of the internals around a few rules, each enforced by tests rath
 - **Do not rebuild what RabbitMQ.Client 7 does.** Publisher-confirm tracking, recovery and callbacks are the
   client's; EasyNetQ adds the semantic layer on top. The same goes for tracing: the client emits wire spans,
   EasyNetQ adds message-level spans and metrics.
-- **Lifecycle pipelines replace the event bus** as the user-facing surface for connection and consumer events.
+- **Lifecycle pipelines** are the user-facing surface for connection and consumer events, on every transport.
 - **Allocation budgets only go down.** Every hot path has an allocation ceiling in
   `Source/EasyNetQ.AllocationTests`; every phase commits its benchmark deltas
   (`Source/EasyNetQ.Benchmarks/results/`).
@@ -75,7 +74,7 @@ cost zero bytes on the hot paths.
 
 **The short version:** most applications that use `IBus` (`PubSub`, `Rpc`, `SendReceive`, `Scheduler`) recompile with
 few or no source changes, and keep talking to 8.x services on the wire. Code that touches the internals (custom
-pipelines, ack strategies, the event bus, publisher-confirmation types) needs editing, and a handful of defaults
+pipelines, ack strategies, per-message events, publisher-confirmation types) needs editing, and a handful of defaults
 changed behavior. Everything new in v9 is opt-in.
 
 ## Upgrade in five steps
@@ -86,9 +85,9 @@ changed behavior. Everything new in v9 is opt-in.
 2. **Update the packages.** Every EasyNetQ package moves to the same 9.x version:
 
    ```xml
-   <PackageReference Include="EasyNetQ" Version="9.0.0-*" />
+   <PackageReference Include="EasyNetQ" Version="9.0.0" />
    <!-- only if you used it in 8.x -->
-   <PackageReference Include="EasyNetQ.Serialization.NewtonsoftJson" Version="9.0.0-*" />
+   <PackageReference Include="EasyNetQ.Serialization.NewtonsoftJson" Version="9.0.0" />
    ```
 
    `EasyNetQ` now bundles `EasyNetQ.Core` (transport-agnostic) and `EasyNetQ.RabbitMQ`; keep referencing `EasyNetQ`.
@@ -210,8 +209,8 @@ public sealed class TimingStep : IMiddleware<ConsumeContext>
 
 ### Connection events → lifecycle pipeline
 
-Subscribing to `IEventBus` for connection events still compiles, but `IEventBus` becomes internal before 9.0 ships.
-Move to the lifecycle pipeline, which works on every transport:
+Subscribe to connection events through the lifecycle pipeline, which works on every transport. `IEventBus` stays public
+and its connection events still work, but only on RabbitMQ; the per-message events are gone (see above):
 
 ```csharp
 services.AddEasyNetQ("host=rabbitmq")
@@ -235,6 +234,14 @@ These only matter if you construct them yourself (tests, fakes, custom registrat
 - `RabbitAdvancedBus` takes an `ITransport`; the confirmation-listener, dispatcher and consumer-factory parameters are gone.
 - `ConsumerHostedService` takes `ConsumerHostOptions`, `ConsumerHostStatus` and a logger.
 
+Public types stay public: inherit from one that is not sealed, pass its constructor parameters on, and register it after
+`AddEasyNetQ(...)`:
+
+```csharp
+services.AddEasyNetQ("host=rabbitmq");
+services.AddSingleton<IConsumeErrorStrategy, MyErrorStrategy>(); // MyErrorStrategy : DefaultConsumeErrorStrategy
+```
+
 ### Nullable annotations
 
 The public API now says where `null` is possible; nothing was renamed or removed, so code compiles, but projects
@@ -257,6 +264,8 @@ with `<Nullable>enable</Nullable>` see new warnings where they dereference these
 
 - `IMessageSerializer` (generic, descriptor-based) is the primary interface. Existing `ISerializer` implementations,
   Newtonsoft included, keep working: they are wrapped in `LegacyMessageSerializerAdapter`.
+- `UseSystemTextJson(...)` registers an `IMessageSerializer`, which wins over an `ISerializer`: drop that call when you
+  register your own `ISerializer`.
 - `QueueStats` moved from the RabbitMQ assembly to `EasyNetQ.Core` (same namespace).
 
 ## Behavior changes
@@ -443,9 +452,8 @@ For a git submodule instead of packages, import
 - In a consumer solution, every project that references EasyNetQ, even transitively, imports the props.
 - `tests/source-reference/check.sh` guards this in CI.
 
-# Known gaps before 9.0
+# Known gaps
 
-- `IEventBus` becomes internal; move connection-event subscribers to `Lifecycle(...)` now.
 - RabbitMQ hosts still use `DefaultRpc`; `TransportRpc` replaces it once it copies faulted requests to the error
   queue and resets non-durable reply subscriptions on reconnect.
 - `PubSub`, `SendReceive` and the scheduler are not yet expressed as fluent definitions, and `RabbitAdvancedBus`

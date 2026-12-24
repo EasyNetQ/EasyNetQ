@@ -32,7 +32,8 @@ Working document for the v9 rewrite. Edit as decisions change; the phase plan de
 
 - Transport configurators own the lower layers: UseRabbitMq nests typed queue/channel/consumer/handler
   configurators. Top-level generic configurators remain only for portability and back-compat.
-- Lifecycle pipelines replace the internal event bus (chosen over Mediator).
+- Lifecycle pipelines are the surface for connection and consumer events (chosen over Mediator); `IEventBus` stays public.
+- Types stay public where users can sensibly inherit from them and register their own version.
 - Observability over logging: OpenTelemetry-conform tracing and metrics; the RabbitMQ client keeps the wire
   spans, EasyNetQ adds the semantic layer.
 - Full RabbitMQ.Client 7.x alignment: do not build what the client already does (confirms tracking, recovery,
