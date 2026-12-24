@@ -31,28 +31,28 @@
     <!-- net11.0 assets depend on the 11.0 packages; netstandard2.0 and net10.0 stay on 10.0, which still supports
          .NET 8/9 and .NET Framework consumers -->
     <ItemGroup Condition="'$(TargetFramework)' == 'net11.0'">
-        <PackageVersion Include="Microsoft.AspNetCore.SignalR.Client" Version="11.0.0" />
-        <PackageVersion Include="Microsoft.Bcl.AsyncInterfaces" Version="11.0.0" />
-        <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="11.0.0" />
-        <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="11.0.0" />
-        <PackageVersion Include="Microsoft.Extensions.Hosting.Abstractions" Version="11.0.0" />
-        <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="11.0.0" />
-        <PackageVersion Include="Microsoft.Extensions.Logging.Console" Version="11.0.0" />
-        <PackageVersion Include="System.Diagnostics.DiagnosticSource" Version="11.0.0" />
-        <PackageVersion Include="System.Text.Json" Version="11.0.0" />
-        <PackageVersion Include="System.Threading.Channels" Version="11.0.0" />
+        <PackageVersion Include="Microsoft.AspNetCore.SignalR.Client" Version="11.0.1" />
+        <PackageVersion Include="Microsoft.Bcl.AsyncInterfaces" Version="11.0.1" />
+        <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="11.0.1" />
+        <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="11.0.1" />
+        <PackageVersion Include="Microsoft.Extensions.Hosting.Abstractions" Version="11.0.1" />
+        <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="11.0.1" />
+        <PackageVersion Include="Microsoft.Extensions.Logging.Console" Version="11.0.1" />
+        <PackageVersion Include="System.Diagnostics.DiagnosticSource" Version="11.0.1" />
+        <PackageVersion Include="System.Text.Json" Version="11.0.1" />
+        <PackageVersion Include="System.Threading.Channels" Version="11.0.1" />
     </ItemGroup>
     <ItemGroup Condition="'$(TargetFramework)' != 'net11.0'">
-        <PackageVersion Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.15" />
-        <PackageVersion Include="Microsoft.Bcl.AsyncInterfaces" Version="10.0.15" />
-        <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="10.0.15" />
-        <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.15" />
-        <PackageVersion Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.15" />
-        <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.15" />
-        <PackageVersion Include="Microsoft.Extensions.Logging.Console" Version="10.0.15" />
-        <PackageVersion Include="System.Diagnostics.DiagnosticSource" Version="10.0.15" />
-        <PackageVersion Include="System.Text.Json" Version="10.0.15" />
-        <PackageVersion Include="System.Threading.Channels" Version="10.0.15" />
+        <PackageVersion Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.16" />
+        <PackageVersion Include="Microsoft.Bcl.AsyncInterfaces" Version="10.0.16" />
+        <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="10.0.16" />
+        <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.16" />
+        <PackageVersion Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.16" />
+        <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.16" />
+        <PackageVersion Include="Microsoft.Extensions.Logging.Console" Version="10.0.16" />
+        <PackageVersion Include="System.Diagnostics.DiagnosticSource" Version="10.0.16" />
+        <PackageVersion Include="System.Text.Json" Version="10.0.16" />
+        <PackageVersion Include="System.Threading.Channels" Version="10.0.16" />
     </ItemGroup>
     <ItemGroup Condition="'$(IsPackable)' == 'true'">
         <GlobalPackageReference Include="MinVer" Version="8.0.0" />
