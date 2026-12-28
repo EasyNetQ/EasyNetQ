@@ -1203,6 +1203,7 @@ namespace EasyNetQ.Consumer
     public interface IInternalConsumer : System.IAsyncDisposable
     {
         event EasyNetQ.Consumer.AsyncEventHandler<EasyNetQ.Consumer.InternalConsumerCancelledEventArgs> CancelledAsync;
+        event EasyNetQ.Consumer.AsyncEventHandler<RabbitMQ.Client.Events.AsyncEventArgs> ChannelFaultedAsync;
         System.Threading.Tasks.Task<EasyNetQ.Consumer.InternalConsumerStatus> StartConsumingAsync(bool firstStart = true, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.Task StopConsumingAsync(System.Threading.CancellationToken cancellationToken = default);
     }
@@ -1216,6 +1217,7 @@ namespace EasyNetQ.Consumer
     {
         public InternalConsumer(System.IServiceProvider services, Microsoft.Extensions.Logging.ILogger<EasyNetQ.Consumer.InternalConsumer> logger, EasyNetQ.Consumer.ConsumerConfiguration configuration, EasyNetQ.Consumer.IConsumerConnection connection, EasyNetQ.IEventBus eventBus) { }
         public event EasyNetQ.Consumer.AsyncEventHandler<EasyNetQ.Consumer.InternalConsumerCancelledEventArgs> CancelledAsync;
+        public event EasyNetQ.Consumer.AsyncEventHandler<RabbitMQ.Client.Events.AsyncEventArgs> ChannelFaultedAsync;
         public virtual System.Threading.Tasks.ValueTask DisposeAsync() { }
         public System.Threading.Tasks.Task<EasyNetQ.Consumer.InternalConsumerStatus> StartConsumingAsync(bool firstStart, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.Task StopConsumingAsync(System.Threading.CancellationToken cancellationToken = default) { }
