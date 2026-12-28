@@ -243,7 +243,7 @@ public class InternalConsumer : IInternalConsumer
             return new InternalConsumerStatus(startedQueues, activeQueues, failedQueues);
         }
     }
-    private Task OnChannelShutdownAsync(object? sender, ShutdownEventArgs args)
+    private Task OnChannelShutdownAsync(object sender, ShutdownEventArgs args)
     {
         // Detach from the client's event-dispatch loop before restarting: the restart disposes this channel,
         // which must not happen from inside its own shutdown callback
