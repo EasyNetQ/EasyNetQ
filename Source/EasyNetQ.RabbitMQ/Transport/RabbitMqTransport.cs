@@ -102,7 +102,9 @@ internal sealed class RabbitMqTransportConnection : ITransportConnection
     public bool IsConnected => connection.Status.State == PersistentConnectionState.Connected;
 
     public Task EnsureConnectedAsync(CancellationToken cancellationToken = default)
-        => connection.ConnectAsync();
+        => connection is PersistentConnection persistentConnection
+            ? persistentConnection.EnsureConnectedAsync(cancellationToken)
+            : connection.ConnectAsync();
 
     public ValueTask<ITransportChannel> OpenChannelAsync(ChannelContext context, CancellationToken cancellationToken = default)
         => new(new RabbitMqTransportChannel(type, persistentChannelDispatcher, consumerFactory));

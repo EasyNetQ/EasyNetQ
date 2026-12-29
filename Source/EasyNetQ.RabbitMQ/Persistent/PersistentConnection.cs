@@ -17,7 +17,9 @@ public class PersistentConnection : IPersistentConnection
     private volatile IConnection? initializedConnection;
     private volatile bool disposed;
     private volatile PersistentConnectionStatus status;
-    readonly SemaphoreSlim mutex = new SemaphoreSlim(1);
+    private readonly object mutex = new();
+    private Task<IConnection>? connecting;
+
     /// <summary>
     ///     Creates PersistentConnection
     /// </summary>
@@ -64,7 +66,7 @@ public class PersistentConnection : IPersistentConnection
         )
     {
         if (disposed) throw new ObjectDisposedException(nameof(PersistentConnection));
-        var connection = await InitializeConnectionAsync();
+        var connection = await InitializeConnectionAsync(cancellationToken);
         connection.EnsureIsOpen();
         return await connection.CreateChannelAsync(options, cancellationToken);
     }
@@ -72,43 +74,105 @@ public class PersistentConnection : IPersistentConnection
     /// <inheritdoc />
     public virtual void Dispose()
     {
-        if (disposed) return;
+        lock (mutex)
+        {
+            if (disposed) return;
+            disposed = true;
+        }
 
         DisposeConnection();
-        mutex.Dispose();
-        disposed = true;
     }
 
-    private async Task<IConnection> InitializeConnectionAsync(CancellationToken cancellationToken = default)
+    private Task<IConnection> InitializeConnectionAsync(CancellationToken cancellationToken = default)
     {
-        var connection = initializedConnection;
-        if (connection is not null) return connection;
+        if (initializedConnection is { } connection) return Task.FromResult(connection);
 
+        // Callers share one attempt and its outcome; cancelling a caller stops its wait, not the attempt
+        Task<IConnection> attempt;
+        TaskCompletionSource<IConnection>? started = null;
+        lock (mutex)
+        {
+            if (disposed) throw new ObjectDisposedException(nameof(PersistentConnection));
+            if (initializedConnection is { } established) return Task.FromResult(established);
+            if (connecting is null)
+            {
+                started = new TaskCompletionSource<IConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+                connecting = started.Task;
+            }
+            attempt = connecting;
+        }
+
+        if (started is not null)
+            _ = CompleteAttemptAsync(started);
+
+        return WaitForAttemptAsync(attempt, cancellationToken);
+    }
+
+    private static async Task<IConnection> WaitForAttemptAsync(Task<IConnection> attempt, CancellationToken cancellationToken)
+    {
+#if NET
+        return await attempt.WaitAsync(cancellationToken).ConfigureAwait(false);
+#else
+        var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (cancellationToken.Register(() => cancelled.TrySetResult(true)))
+        {
+            if (await Task.WhenAny(attempt, cancelled.Task).ConfigureAwait(false) != attempt)
+                throw new OperationCanceledException(cancellationToken);
+        }
+
+        return await attempt.ConfigureAwait(false);
+#endif
+    }
+
+    private async Task CompleteAttemptAsync(TaskCompletionSource<IConnection> attempt)
+    {
         try
         {
-            bool lockAcquired = await mutex.WaitAsync(5_000, cancellationToken);
-            if (!lockAcquired)
-                throw new NotSupportedException("Non-recoverable connection is not supported");
-            try
-            {
-                connection = initializedConnection;
-                if (connection is not null) return connection;
-                connection = initializedConnection = await CreateConnectionAsync(CancellationToken.None);
-            }
-            finally
-            {
-                mutex.Release();
-            }
+            attempt.SetResult(await EstablishConnectionAsync().ConfigureAwait(false));
+        }
+        catch (Exception exception)
+        {
+            attempt.SetException(exception);
+            // every caller may have stopped waiting: reading the exception marks it as observed
+            _ = attempt.Task.Exception;
+        }
+    }
+
+    private async Task<IConnection> EstablishConnectionAsync()
+    {
+        IConnection connection;
+        try
+        {
+            connection = await CreateConnectionAsync(CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
             status = status.ToDisconnected(exception.Message);
+            lock (mutex)
+                connecting = null;
             throw;
         }
 
-        status = status.ToConnected();
+        bool disposedMeanwhile;
+        lock (mutex)
+        {
+            connecting = null;
+            disposedMeanwhile = disposed;
+            if (!disposedMeanwhile)
+            {
+                initializedConnection = connection;
+                status = status.ToConnected();
+            }
+        }
+
+        if (disposedMeanwhile)
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw new ObjectDisposedException(nameof(PersistentConnection));
+        }
+
         logger.ConnectionEstablished(type, connection.Endpoint.HostName, connection.Endpoint.Port);
-        await eventBus.PublishAsync(new ConnectionCreatedEvent(type, connection.Endpoint));
+        await eventBus.PublishAsync(new ConnectionCreatedEvent(type, connection.Endpoint)).ConfigureAwait(false);
         return connection;
     }
 
