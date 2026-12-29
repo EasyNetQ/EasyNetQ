@@ -58,6 +58,7 @@ internal sealed class RabbitMqTransportConnection : ITransportConnection
     private readonly IPersistentChannelDispatcher persistentChannelDispatcher;
     private readonly IConsumerFactory consumerFactory;
     private readonly LifecycleNotifier? notifier;
+    private readonly IEventBus? eventBus;
     private readonly IDisposable[] lifecycleSubscriptions;
 
     public RabbitMqTransportConnection(
@@ -75,6 +76,7 @@ internal sealed class RabbitMqTransportConnection : ITransportConnection
         this.persistentChannelDispatcher = persistentChannelDispatcher;
         this.consumerFactory = consumerFactory;
         this.notifier = notifier;
+        this.eventBus = eventBus;
 
         // bridge the internal events onto the lifecycle pipeline; the internal bus goes away in phase 6
         lifecycleSubscriptions = notifier is { } lifecycle && eventBus is not null
@@ -105,7 +107,7 @@ internal sealed class RabbitMqTransportConnection : ITransportConnection
         => connection.ConnectAsync();
 
     public ValueTask<ITransportChannel> OpenChannelAsync(ChannelContext context, CancellationToken cancellationToken = default)
-        => new(new RabbitMqTransportChannel(type, persistentChannelDispatcher, consumerFactory));
+        => new(new RabbitMqTransportChannel(type, persistentChannelDispatcher, consumerFactory, eventBus));
 
     // the persistent connections are owned by the container; only the lifecycle bridge is ours
     public ValueTask DisposeAsync()
@@ -121,21 +123,24 @@ internal sealed class RabbitMqTransportChannel : ITransportChannel
     private readonly PersistentConnectionType type;
     private readonly IPersistentChannelDispatcher persistentChannelDispatcher;
     private readonly IConsumerFactory consumerFactory;
+    private readonly IEventBus? eventBus;
     private readonly PersistentChannelDispatchOptions publishOptions;
     private readonly PersistentChannelDispatchOptions publishWithConfirmsOptions;
 
     public RabbitMqTransportChannel(
         PersistentConnectionType type,
         IPersistentChannelDispatcher persistentChannelDispatcher,
-        IConsumerFactory consumerFactory
+        IConsumerFactory consumerFactory,
+        IEventBus? eventBus
     )
     {
         this.type = type;
         this.persistentChannelDispatcher = persistentChannelDispatcher;
         this.consumerFactory = consumerFactory;
+        this.eventBus = eventBus;
         publishOptions = new PersistentChannelDispatchOptions("Publish", type);
         publishWithConfirmsOptions = new PersistentChannelDispatchOptions("PublishWithConfirms", type, PublisherConfirms: true);
-        Topology = new RabbitMqTopology(persistentChannelDispatcher, new PersistentChannelDispatchOptions("Topology", type));
+        Topology = new RabbitMqTopology(persistentChannelDispatcher, new PersistentChannelDispatchOptions("Topology", type), eventBus);
     }
 
     public ITopology Topology { get; }
@@ -144,42 +149,50 @@ internal sealed class RabbitMqTransportChannel : ITransportChannel
 
     public async ValueTask PublishAsync(PublishContext context)
     {
-        if (context.PublisherConfirms)
+        try
         {
-            // The action starts the publish inside the channel mutex and hands back the in-flight task; the
-            // client-side confirmation tracking completes it when the broker confirms. Awaiting it here, outside
-            // the mutex, keeps confirmed publishes concurrent (bounded by the channel's rate limiter).
-            var publishTask = await persistentChannelDispatcher.InvokeAsync<Task, StartConfirmedPublishAction>(
-                new StartConfirmedPublishAction(context.Exchange, context.RoutingKey, context.Mandatory, context.Properties, context.Body),
-                publishWithConfirmsOptions,
-                context.CancellationToken
-            ).ConfigureAwait(false);
+            if (context.PublisherConfirms)
+            {
+                // The action starts the publish inside the channel mutex and hands back the in-flight task; the
+                // client-side confirmation tracking completes it when the broker confirms. Awaiting it here, outside
+                // the mutex, keeps confirmed publishes concurrent (bounded by the channel's rate limiter).
+                var publishTask = await persistentChannelDispatcher.InvokeAsync<Task, StartConfirmedPublishAction>(
+                    new StartConfirmedPublishAction(context.Exchange, context.RoutingKey, context.Mandatory, context.Properties, context.Body),
+                    publishWithConfirmsOptions,
+                    context.CancellationToken
+                ).ConfigureAwait(false);
 
-            try
-            {
-                await publishTask.ConfigureAwait(false);
+                try
+                {
+                    await publishTask.ConfigureAwait(false);
+                }
+                catch (PublishReturnException exception)
+                {
+                    throw new PublishReturnedException(
+                        $"Broker has returned the message: {exception.ReplyCode} {exception.ReplyText} (exchange={exception.Exchange}, routingKey={exception.RoutingKey})",
+                        exception
+                    );
+                }
+                catch (PublishException exception)
+                {
+                    throw new PublishNackedException(
+                        $"Broker has signalled that the publish {exception.PublishSequenceNumber} was nacked", exception
+                    );
+                }
             }
-            catch (PublishReturnException exception)
+            else
             {
-                throw new PublishReturnedException(
-                    $"Broker has returned the message: {exception.ReplyCode} {exception.ReplyText} (exchange={exception.Exchange}, routingKey={exception.RoutingKey})",
-                    exception
-                );
-            }
-            catch (PublishException exception)
-            {
-                throw new PublishNackedException(
-                    $"Broker has signalled that the publish {exception.PublishSequenceNumber} was nacked", exception
-                );
+                await persistentChannelDispatcher.InvokeAsync<bool, BasicPublishAction>(
+                    new BasicPublishAction(context.Exchange, context.RoutingKey, context.Mandatory, context.Properties, context.Body),
+                    publishOptions,
+                    context.CancellationToken
+                ).ConfigureAwait(false);
             }
         }
-        else
+        catch (Exception exception) when (eventBus is not null && MissingExchange.IsReportedBy(exception, out _))
         {
-            await persistentChannelDispatcher.InvokeAsync<bool, BasicPublishAction>(
-                new BasicPublishAction(context.Exchange, context.RoutingKey, context.Mandatory, context.Properties, context.Body),
-                publishOptions,
-                context.CancellationToken
-            ).ConfigureAwait(false);
+            await eventBus.PublishAsync(new DeclaredTopologyLostEvent(exception.Message)).ConfigureAwait(false);
+            throw;
         }
     }
 

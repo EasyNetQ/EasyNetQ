@@ -120,6 +120,9 @@ internal static partial class Log
     [LoggerMessage(407, LogLevel.Debug, "Deleted exchange {Exchange}")]
     public static partial void ExchangeDeleted(this ILogger logger, string exchange);
 
+    [LoggerMessage(412, LogLevel.Warning, "The broker reported a missing exchange: {Reason}. It is declared again on the next publish, but its bindings are not: until subscribers bind their queues again, messages published to it are dropped")]
+    public static partial void ExchangeMissing(this ILogger logger, string reason);
+
     [LoggerMessage(408, LogLevel.Debug, "Bound queue {Queue} to exchange {Exchange} with routing key {RoutingKey} and arguments {Arguments}")]
     public static partial void QueueBound(this ILogger logger, string queue, string exchange, string routingKey, string? arguments);
 

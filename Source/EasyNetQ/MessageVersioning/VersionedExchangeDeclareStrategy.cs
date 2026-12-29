@@ -9,7 +9,7 @@ public class VersionedExchangeDeclareStrategy : IExchangeDeclareStrategy, IDispo
 {
     private readonly IAdvancedBus advancedBus;
     private readonly IConventions conventions;
-    private readonly AsyncCache<ExchangeKey, Exchange> declaredExchanges;
+    private readonly DeclaredExchangeCache<ExchangeKey> declaredExchanges;
     private bool disposed;
 
     [RequiresUnreferencedCode(Compat.ReflectionApi)]
@@ -18,13 +18,13 @@ public class VersionedExchangeDeclareStrategy : IExchangeDeclareStrategy, IDispo
         this.conventions = conventions;
         this.advancedBus = advancedBus;
 
-        declaredExchanges = new AsyncCache<ExchangeKey, Exchange>((k, c) => advancedBus.ExchangeDeclareAsync(k.Name, k.Type, cancellationToken: c));
+        declaredExchanges = new DeclaredExchangeCache<ExchangeKey>(advancedBus, (k, c) => advancedBus.ExchangeDeclareAsync(k.Name, k.Type, cancellationToken: c));
     }
 
     /// <inheritdoc />
     public Task<Exchange> DeclareExchangeAsync(string exchangeName, string exchangeType, CancellationToken cancellationToken)
     {
-        return declaredExchanges.GetOrAddAsync(new ExchangeKey(exchangeName, exchangeType), cancellationToken);
+        return declaredExchanges.GetOrDeclareAsync(new ExchangeKey(exchangeName, exchangeType), cancellationToken);
     }
 
     /// <inheritdoc />

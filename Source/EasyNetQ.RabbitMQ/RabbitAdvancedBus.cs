@@ -42,6 +42,7 @@ public class RabbitAdvancedBus : IAdvancedBus, IDisposable
     private readonly ITopology consumerTopology;
 
     private volatile bool disposed;
+    private int declaredTopologyVersion;
     private readonly PipelineStep<PublishContext> publishPipeline;
     private readonly PipelineStep<PublishContext> typedPublishPipeline;
     private readonly ContextPool<PublishContext> publishContextPool;
@@ -95,7 +96,8 @@ public class RabbitAdvancedBus : IAdvancedBus, IDisposable
             this.eventBus.Subscribe<ConnectionDisconnectedEvent>(OnConnectionDisconnected),
             this.eventBus.Subscribe<ConnectionBlockedEvent>(OnConnectionBlocked),
             this.eventBus.Subscribe<ConnectionUnblockedEvent>(OnConnectionUnblocked),
-            this.eventBus.Subscribe<ReturnedMessageEvent>(OnMessageReturned)
+            this.eventBus.Subscribe<ReturnedMessageEvent>(OnMessageReturned),
+            this.eventBus.Subscribe<DeclaredTopologyLostEvent>(OnDeclaredTopologyLost)
         ];
 
         producerConnectionContext = new ConnectionContext("Producer", services);
@@ -119,6 +121,12 @@ public class RabbitAdvancedBus : IAdvancedBus, IDisposable
             .UseSerialize(new SerializeStep(messageSerializer, correlationIdGenerator, persistentMessagesByDefault: null))
             .Build(services, PublishInternalAsync);
     }
+
+    /// <summary>
+    ///     Changes when exchanges declared before may no longer exist
+    /// </summary>
+    internal int DeclaredTopologyVersion => Volatile.Read(ref declaredTopologyVersion);
+
     public bool IsConnected =>
         GetConnection(PersistentConnectionType.Producer).Status.State == PersistentConnectionState.Connected
         && GetConnection(PersistentConnectionType.Consumer).Status.State == PersistentConnectionState.Connected;
@@ -719,6 +727,14 @@ public class RabbitAdvancedBus : IAdvancedBus, IDisposable
     private Task OnMessageReturned(ReturnedMessageEvent messageEvent)
     {
         MessageReturned?.Invoke(this, new MessageReturnedEventArgs(messageEvent.Body, messageEvent.Properties, messageEvent.Info));
+        return Task.CompletedTask;
+    }
+
+    private Task OnDeclaredTopologyLost(DeclaredTopologyLostEvent messageEvent)
+    {
+        Interlocked.Increment(ref declaredTopologyVersion);
+        if (messageEvent.Reason is { } reason)
+            logger.ExchangeMissing(reason);
         return Task.CompletedTask;
     }
 

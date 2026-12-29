@@ -1,4 +1,5 @@
 using EasyNetQ.Configuration;
+using EasyNetQ.Events;
 using EasyNetQ.Internals;
 using EasyNetQ.Persistent;
 using EasyNetQ.Pipeline;
@@ -23,7 +24,10 @@ public sealed class TransportMessagePublisher : IMessagePublisher, IAsyncDisposa
     private readonly BusOptions busOptions;
 
     private readonly SemaphoreSlim initLock = new(1, 1);
+    private readonly IDisposable? topologyLostSubscription;
     private volatile Runtime? runtime;
+    private int topologyVersion;
+    private int declaredTopologyVersion;
     private ITransportConnection? connection;
     private ITransportChannel? channel;
 
@@ -52,6 +56,11 @@ public sealed class TransportMessagePublisher : IMessagePublisher, IAsyncDisposa
         this.messageSerializer = messageSerializer;
         this.registry = registry;
         busOptions = services.GetService<BusOptions>() ?? new BusOptions();
+        topologyLostSubscription = services.GetService<IEventBus>()?.Subscribe<DeclaredTopologyLostEvent>(_ =>
+        {
+            Interlocked.Increment(ref topologyVersion);
+            return Task.CompletedTask;
+        });
     }
 
     /// <inheritdoc />
@@ -73,6 +82,9 @@ public sealed class TransportMessagePublisher : IMessagePublisher, IAsyncDisposa
             throw new InvalidOperationException(
                 $"No publish route is registered for {typeof(T)}. Register one with Publish(p => p.Exchange(...).Message<{typeof(T).Name}>(...))"
             );
+
+        if (Volatile.Read(ref declaredTopologyVersion) != Volatile.Read(ref topologyVersion))
+            await RedeclareExchangesAsync(cancellationToken).ConfigureAwait(false);
 
         var context = currentRuntime.ContextPool.Rent();
         try
@@ -111,7 +123,10 @@ public sealed class TransportMessagePublisher : IMessagePublisher, IAsyncDisposa
             connection = await transport.ConnectAsync(connectionContext, cancellationToken).ConfigureAwait(false);
             var channelContext = new ChannelContext(connectionContext);
             channel = await connection.OpenChannelAsync(channelContext, cancellationToken).ConfigureAwait(false);
-            var topology = channel.Topology;
+            // read before the declares: if the topology is lost meanwhile, the next publish declares it again
+            var version = Volatile.Read(ref topologyVersion);
+            await DeclareExchangesAsync(channel.Topology, cancellationToken).ConfigureAwait(false);
+            Volatile.Write(ref declaredTopologyVersion, version);
 
             var correlationIdGenerator = services.GetRequiredService<ICorrelationIdGenerationStrategy>();
             var table = new PublishRouteTable(registry);
@@ -119,9 +134,6 @@ public sealed class TransportMessagePublisher : IMessagePublisher, IAsyncDisposa
             var publishChannel = channel;
             foreach (var definition in definitions)
             {
-                if (topology is not null && definition.ExchangeToDeclare is { } exchange)
-                    await topology.DeclareExchangeAsync(exchange, cancellationToken).ConfigureAwait(false);
-
                 foreach (var registration in definition.MessageRegistrations)
                     registration(table);
 
@@ -149,9 +161,37 @@ public sealed class TransportMessagePublisher : IMessagePublisher, IAsyncDisposa
         }
     }
 
+    private async ValueTask RedeclareExchangesAsync(CancellationToken cancellationToken)
+    {
+        await initLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var version = Volatile.Read(ref topologyVersion);
+            if (declaredTopologyVersion == version) return;
+
+            using var cts = cancellationToken.WithTimeout(busOptions.Timeout);
+            await DeclareExchangesAsync(channel?.Topology, cts.Token).ConfigureAwait(false);
+            Volatile.Write(ref declaredTopologyVersion, version);
+        }
+        finally
+        {
+            initLock.Release();
+        }
+    }
+
+    private async ValueTask DeclareExchangesAsync(ITopology? topology, CancellationToken cancellationToken)
+    {
+        if (topology is null) return;
+
+        foreach (var definition in definitions)
+            if (definition.ExchangeToDeclare is { } exchange)
+                await topology.DeclareExchangeAsync(exchange, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
+        topologyLostSubscription?.Dispose();
         if (channel is not null)
             await channel.DisposeAsync().ConfigureAwait(false);
         if (connection is not null)

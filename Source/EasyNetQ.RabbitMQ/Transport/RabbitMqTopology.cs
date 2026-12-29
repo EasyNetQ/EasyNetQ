@@ -1,4 +1,5 @@
 using EasyNetQ.ChannelDispatcher;
+using EasyNetQ.Events;
 
 namespace EasyNetQ.Transport;
 
@@ -9,11 +10,15 @@ internal sealed class RabbitMqTopology : ITopology
 {
     private readonly IPersistentChannelDispatcher persistentChannelDispatcher;
     private readonly PersistentChannelDispatchOptions dispatchOptions;
+    private readonly IEventBus? eventBus;
 
-    public RabbitMqTopology(IPersistentChannelDispatcher persistentChannelDispatcher, in PersistentChannelDispatchOptions dispatchOptions)
+    public RabbitMqTopology(
+        IPersistentChannelDispatcher persistentChannelDispatcher, in PersistentChannelDispatchOptions dispatchOptions, IEventBus? eventBus
+    )
     {
         this.persistentChannelDispatcher = persistentChannelDispatcher;
         this.dispatchOptions = dispatchOptions;
+        this.eventBus = eventBus;
     }
 
     public async ValueTask DeclareExchangeAsync(ExchangeDefinition exchange, CancellationToken cancellationToken = default)
@@ -82,18 +87,26 @@ internal sealed class RabbitMqTopology : ITopology
 
     public async ValueTask BindAsync(BindingDefinition binding, CancellationToken cancellationToken = default)
     {
-        await persistentChannelDispatcher.InvokeAsync(
-            async x =>
-            {
-                if (binding.DestinationIsExchange)
-                    await x.ExchangeBindAsync(binding.Destination, binding.Source, binding.RoutingKey, binding.Arguments.ToAmqpTable(), cancellationToken: cancellationToken);
-                else
-                    await x.QueueBindAsync(binding.Destination, binding.Source, binding.RoutingKey, binding.Arguments.ToAmqpTable(), cancellationToken: cancellationToken);
-                return true;
-            },
-            dispatchOptions,
-            cancellationToken
-        ).ConfigureAwait(false);
+        try
+        {
+            await persistentChannelDispatcher.InvokeAsync(
+                async x =>
+                {
+                    if (binding.DestinationIsExchange)
+                        await x.ExchangeBindAsync(binding.Destination, binding.Source, binding.RoutingKey, binding.Arguments.ToAmqpTable(), cancellationToken: cancellationToken);
+                    else
+                        await x.QueueBindAsync(binding.Destination, binding.Source, binding.RoutingKey, binding.Arguments.ToAmqpTable(), cancellationToken: cancellationToken);
+                    return true;
+                },
+                dispatchOptions,
+                cancellationToken
+            ).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (eventBus is not null && MissingExchange.IsReportedBy(exception, out _))
+        {
+            await eventBus.PublishAsync(new DeclaredTopologyLostEvent(exception.Message)).ConfigureAwait(false);
+            throw;
+        }
     }
 
     public async ValueTask UnbindAsync(BindingDefinition binding, CancellationToken cancellationToken = default)

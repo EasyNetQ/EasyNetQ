@@ -49,12 +49,27 @@ public class DefaultPubSub : IPubSub
             Headers = publishConfiguration.MessageHeaders,
             DeliveryMode = messageDeliveryModeStrategy.GetDeliveryMode(messageType),
         };
-        var exchange = await exchangeDeclareStrategy.DeclareExchangeAsync(
-            messageType, conventions.ExchangeTypeConvention(messageType), cts.Token
-        ).ConfigureAwait(false);
-        await advancedBus.PublishAsync(
-            exchange.Name, publishConfiguration.Topic, null, publishConfiguration.PublisherConfirms, advancedMessageProperties, message, cts.Token
-        ).ConfigureAwait(false);
+        for (var repeated = false; ; repeated = true)
+        {
+            string? sentTo = null;
+            try
+            {
+                var exchange = await exchangeDeclareStrategy.DeclareExchangeAsync(
+                    messageType, conventions.ExchangeTypeConvention(messageType), cts.Token
+                ).ConfigureAwait(false);
+                sentTo = exchange.Name;
+                await advancedBus.PublishAsync(
+                    exchange.Name, publishConfiguration.Topic, null, publishConfiguration.PublisherConfirms, advancedMessageProperties, message, cts.Token
+                ).ConfigureAwait(false);
+                return;
+            }
+            catch (Exception exception) when (
+                !repeated && MissingExchange.CanPublishAgain(exception, sentTo, publishConfiguration.PublisherConfirms ?? configuration.PublisherConfirms)
+            )
+            {
+                // the next iteration declares the exchange again
+            }
+        }
     }
 
     /// <inheritdoc />
