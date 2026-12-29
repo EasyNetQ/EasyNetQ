@@ -5,6 +5,7 @@ using EasyNetQ.Topology;
 using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using RabbitMQ.Client.Exceptions;
 
 namespace EasyNetQ.Consumer;
 
@@ -100,6 +101,7 @@ public class InternalConsumer : IInternalConsumer
 #pragma warning restore IDISP026
 {
     private readonly Dictionary<string, AsyncBasicConsumer> consumers = new();
+    private readonly HashSet<string> consumedQueues = new();
     private readonly AsyncLock mutex = new();
 
     private readonly ConsumerConfiguration configuration;
@@ -226,6 +228,7 @@ public class InternalConsumer : IInternalConsumer
                         cancellationToken // cancellationToken
                     );
                     consumers.Add(queue.Name, consumer);
+                    consumedQueues.Add(queue.Name);
 
                     logger.ConsumerDeclared(consumerTag, queue.Name);
 
@@ -240,6 +243,8 @@ public class InternalConsumer : IInternalConsumer
                     await consumer.DisposeAsync();
                     failedQueues.Add(queue);
                     consumeOutcomeUnknown |= channel.IsOpen;
+                    if (!firstStart && consumedQueues.Contains(queue.Name) && IsQueueNotFound(exception))
+                        await TryRecreateQueueAsync(queue, perQueueConfiguration.Context.RedeclareTopology, cancellationToken);
                 }
             }
 
@@ -247,6 +252,41 @@ public class InternalConsumer : IInternalConsumer
                 RaiseChannelFaulted();
 
             return new InternalConsumerStatus(startedQueues, activeQueues, failedQueues);
+        }
+    }
+
+    private static bool IsQueueNotFound(Exception exception) =>
+        exception is OperationInterruptedException { ShutdownReason.ReplyCode: AmqpErrorCodes.NotFound } and not AlreadyClosedException;
+
+    private async Task TryRecreateQueueAsync(
+        Queue queue, Func<CancellationToken, Task>? redeclareTopology, CancellationToken cancellationToken
+    )
+    {
+        // Guessed parameters would create a wrong queue, and the next declare with the right ones would fail
+        if (redeclareTopology == null && !queue.IsDeclared) return;
+
+        try
+        {
+            if (redeclareTopology != null)
+            {
+                await redeclareTopology(cancellationToken);
+                logger.LogWarning("Queue {Queue} was missing and has been re-created with its bindings", queue.Name);
+                return;
+            }
+
+            await using var topologyChannel = await connection.CreateChannelAsync(cancellationToken: cancellationToken);
+            await topologyChannel.QueueDeclareAsync(
+                queue.Name, queue.IsDurable, queue.IsExclusive, queue.IsAutoDelete, queue.Arguments.ToAmqpTable(), cancellationToken: cancellationToken
+            );
+
+            logger.LogWarning(
+                "Queue {Queue} was missing and has been re-created, its bindings are unknown to the consumer and are not restored",
+                queue.Name
+            );
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Failed to re-create missing queue {Queue}", queue.Name);
         }
     }
 

@@ -474,7 +474,7 @@ public class RabbitAdvancedBus : IAdvancedBus, IDisposable
             );
         }
 
-        return new Queue(queueName, options.IsDurable, options.IsExclusive, options.IsAutoDelete, options.Arguments);
+        return new Queue(queueName, options.IsDurable, options.IsExclusive, options.IsAutoDelete, options.Arguments) { IsDeclared = true };
     }
 
     /// <inheritdoc />

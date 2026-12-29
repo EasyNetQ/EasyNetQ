@@ -47,4 +47,9 @@ public readonly struct Queue : IBindable
     ///     The queue arguments
     /// </summary>
     public IDictionary<string, object>? Arguments { get; }
+
+    /// <summary>
+    ///     If set the bus declared the queue, so the other properties are the actual parameters of the queue
+    /// </summary>
+    internal bool IsDeclared { get; init; }
 }

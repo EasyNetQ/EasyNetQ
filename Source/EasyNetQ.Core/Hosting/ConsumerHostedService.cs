@@ -185,19 +185,9 @@ public sealed class ConsumerHostedService : IHostedService, IAsyncDisposable
         var busOptions = services.GetService<BusOptions>() ?? new BusOptions();
         var telemetryOptions = services.GetService<TelemetryOptions>();
 
-        var queueName = definition.Queue;
-        if (topology is not null)
-        {
-            foreach (var exchange in definition.ExchangesToDeclare)
-                await topology.DeclareExchangeAsync(exchange, cancellationToken).ConfigureAwait(false);
-            if (definition.QueueToDeclare is { } queueDefinition)
-                queueName = await topology.DeclareQueueAsync(queueDefinition, cancellationToken).ConfigureAwait(false);
-            foreach (var binding in definition.Bindings)
-                await topology.BindAsync(
-                    new BindingDefinition(binding.Exchange, queueName, binding.RoutingKey) { Arguments = binding.Arguments },
-                    cancellationToken
-                ).ConfigureAwait(false);
-        }
+        var queueName = topology is null
+            ? definition.Queue
+            : await DeclareTopologyAsync(topology, definition, cancellationToken).ConfigureAwait(false);
 
         var handlers = new HandlerTable(registry);
         foreach (var registration in definition.HandlerRegistrations)
@@ -209,6 +199,13 @@ public sealed class ConsumerHostedService : IHostedService, IAsyncDisposable
             AutoAck = definition.AutoAck,
             Handlers = handlers,
         };
+        // a server-named queue would get another name
+        if (topology is not null && definition.QueueToDeclare is { Name.Length: > 0 })
+            consumerContext.RedeclareTopology = async token =>
+            {
+                using var cts = token.WithTimeout(busOptions.Timeout);
+                await DeclareTopologyAsync(topology, definition, cts.Token).ConfigureAwait(false);
+            };
         if (telemetryOptions is not null)
             consumerContext.Set(Keys.ConsumerTelemetry, new ConsumerTelemetry(queueName, telemetryOptions.MessagingSystem));
         definition.ConfigureContext?.Invoke(consumerContext);
@@ -218,6 +215,21 @@ public sealed class ConsumerHostedService : IHostedService, IAsyncDisposable
         consumerContext.MessagePipeline = pipelineBuilder.Build(services, DispatchTerminal);
 
         return await transportChannel.StartConsumerAsync([consumerContext], cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<string> DeclareTopologyAsync(ITopology topology, ConsumerDefinition definition, CancellationToken cancellationToken)
+    {
+        var queueName = definition.Queue;
+        foreach (var exchange in definition.ExchangesToDeclare)
+            await topology.DeclareExchangeAsync(exchange, cancellationToken).ConfigureAwait(false);
+        if (definition.QueueToDeclare is { } queueDefinition)
+            queueName = await topology.DeclareQueueAsync(queueDefinition, cancellationToken).ConfigureAwait(false);
+        foreach (var binding in definition.Bindings)
+            await topology.BindAsync(
+                new BindingDefinition(binding.Exchange, queueName, binding.RoutingKey) { Arguments = binding.Arguments },
+                cancellationToken
+            ).ConfigureAwait(false);
+        return queueName;
     }
 
     private async ValueTask NotifyStartFailedAsync(Exception exception, CancellationToken cancellationToken)

@@ -300,6 +300,8 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
         this.lifecycle = lifecycle;
     }
 
+    public Guid ConsumerId => consumer.Id;
+
     public async ValueTask DisposeAsync()
     {
         lifecycle?.Dispose();
