@@ -57,12 +57,12 @@ public class InMemoryBusTests
 
         var published = DateTime.UtcNow;
         await bus.Scheduler.FuturePublishAsync(new Reminder("tea"), TimeSpan.FromMilliseconds(300), TestContext.Current.CancellationToken);
-        transport.Broker.MessageCount("tests.reminders_00_00_00_00").Should().Be(1, "the message waits in the delay queue");
+        transport.Broker.MessageCount("tests.reminders_00_00_00_00_300").Should().Be(1, "the message waits in the delay queue");
 
         var (reminder, at) = await received.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
         reminder.Text.Should().Be("tea");
         (at - published).Should().BeGreaterThanOrEqualTo(TimeSpan.FromMilliseconds(250));
-        transport.Broker.MessageCount("tests.reminders_00_00_00_00").Should().Be(0);
+        transport.Broker.MessageCount("tests.reminders_00_00_00_00_300").Should().Be(0);
     }
 
     [Fact]

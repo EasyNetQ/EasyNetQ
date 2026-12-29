@@ -56,7 +56,8 @@ public class DeadLetterExchangeAndMessageTtlScheduler : IScheduler
             cts.Token
         ).ConfigureAwait(false);
 
-        var delayString = delay.ToString(@"dd\_hh\_mm\_ss");
+        // the queue TTL is in milliseconds: delays that share a name but not a TTL fail with PRECONDITION_FAILED
+        var delayString = delay.ToString(delay.Milliseconds == 0 ? @"dd\_hh\_mm\_ss" : @"dd\_hh\_mm\_ss\_fff");
         var futureExchange = await exchangeDeclareStrategy.DeclareExchangeAsync(
             $"{conventions.ExchangeNamingConvention(typeof(T))}_{delayString}",
             ExchangeType.Topic,
