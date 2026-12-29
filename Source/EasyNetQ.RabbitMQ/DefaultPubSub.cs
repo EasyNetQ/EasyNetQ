@@ -1,9 +1,11 @@
 using System.Collections.Concurrent;
+using EasyNetQ.Consumer;
 using EasyNetQ.Events;
 using EasyNetQ.Internals;
 using EasyNetQ.Producer;
 using EasyNetQ.Persistent;
 using EasyNetQ.Topology;
+using EasyNetQ.Transport;
 using Microsoft.Extensions.Logging;
 
 namespace EasyNetQ;
@@ -78,12 +80,11 @@ public class DefaultPubSub : IPubSub, IDisposable
             Headers = publishConfiguration.MessageHeaders,
             DeliveryMode = messageDeliveryModeStrategy.GetDeliveryMode(messageType),
         };
-        var advancedMessage = new Message<T>(message, advancedMessageProperties);
         var exchange = await exchangeDeclareStrategy.DeclareExchangeAsync(
             messageType, conventions.ExchangeTypeConvention(messageType), cts.Token
         ).ConfigureAwait(false);
         await advancedBus.PublishAsync(
-            exchange.Name, publishConfiguration.Topic, null, publishConfiguration.PublisherConfirms, advancedMessage, cts.Token
+            exchange.Name, publishConfiguration.Topic, null, publishConfiguration.PublisherConfirms, advancedMessageProperties, message, cts.Token
         ).ConfigureAwait(false);
     }
 
@@ -148,7 +149,7 @@ public class DefaultPubSub : IPubSub, IDisposable
 
         Task<IAsyncDisposable> ConsumeAsync() => advancedBus.ConsumeAsync<T>(
             queue,
-            (message, _, cancellation) => ToAckDecisionAsync(onMessage(message.Body!, cancellation)),
+            (body, context) => ToAckDecisionAsync(onMessage(body!, context.CancellationToken)),
             c =>
             {
                 c.WithPrefetchCount(subscriptionConfiguration.PrefetchCount)
@@ -162,6 +163,7 @@ public class DefaultPubSub : IPubSub, IDisposable
             }
         );
     }
+
     private static async ValueTask<AckDecision> ToAckDecisionAsync(Task task)
     {
         await task.ConfigureAwait(false);
@@ -235,9 +237,10 @@ public class DefaultPubSub : IPubSub, IDisposable
 
         public void RequestRestore() => restoreRequested = true;
 
-        public void OnConsumerStopped(object stoppedConsumer)
+        public void OnConsumerStopped(IConsumer stoppedConsumer)
         {
-            if (ReferenceEquals(consumer, stoppedConsumer))
+            // The advanced bus returns the transport's wrapper, the event carries the consumer inside it
+            if (consumer is RabbitMqTransportConsumer current && current.ConsumerId == stoppedConsumer.Id)
                 consumerStopped = true;
         }
 
@@ -256,8 +259,11 @@ public class DefaultPubSub : IPubSub, IDisposable
 
                 if (consumerStopped)
                 {
-                    consumer = await consume().ConfigureAwait(false);
+                    // Already stopped, but it still holds its lifecycle event subscriptions
+                    await consumer.DisposeAsync().ConfigureAwait(false);
+                    var restarted = await consume().ConfigureAwait(false);
                     consumerStopped = false;
+                    consumer = restarted;
                 }
             }
             catch

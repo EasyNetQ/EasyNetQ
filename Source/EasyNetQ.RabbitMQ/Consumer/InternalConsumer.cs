@@ -101,6 +101,7 @@ public class InternalConsumer : IInternalConsumer
 #pragma warning restore IDISP026
 {
     private readonly Dictionary<string, AsyncBasicConsumer> consumers = new();
+    private readonly HashSet<string> consumedQueues = new();
     private readonly AsyncLock mutex = new();
 
     private readonly ConsumerConfiguration configuration;
@@ -227,6 +228,7 @@ public class InternalConsumer : IInternalConsumer
                         cancellationToken // cancellationToken
                     );
                     consumers.Add(queue.Name, consumer);
+                    consumedQueues.Add(queue.Name);
 
                     logger.ConsumerDeclared(consumerTag, queue.Name);
 
@@ -241,9 +243,8 @@ public class InternalConsumer : IInternalConsumer
                     await consumer.DisposeAsync();
                     failedQueues.Add(queue);
                     consumeOutcomeUnknown |= channel.IsOpen;
-                    // Only on a restart: on the first start a missing queue is an error the caller should know about
-                    if (!firstStart && IsQueueNotFound(exception))
-                        await TryRecreateQueueAsync(queue, cancellationToken);
+                    if (!firstStart && consumedQueues.Contains(queue.Name) && IsQueueNotFound(exception))
+                        await TryRecreateQueueAsync(queue, perQueueConfiguration.Context.RedeclareTopology, cancellationToken);
                 }
             }
 
@@ -253,15 +254,29 @@ public class InternalConsumer : IInternalConsumer
             return new InternalConsumerStatus(startedQueues, activeQueues, failedQueues);
         }
     }
+
     private static bool IsQueueNotFound(Exception exception) =>
-exception is OperationInterruptedException { ShutdownReason.ReplyCode: AmqpErrorCodes.NotFound } and not AlreadyClosedException;
-    private async Task TryRecreateQueueAsync(Queue queue, CancellationToken cancellationToken)
+        exception is OperationInterruptedException { ShutdownReason.ReplyCode: AmqpErrorCodes.NotFound } and not AlreadyClosedException;
+
+    private async Task TryRecreateQueueAsync(
+        Queue queue, Func<CancellationToken, Task>? redeclareTopology, CancellationToken cancellationToken
+    )
     {
+        // Guessed parameters would create a wrong queue, and the next declare with the right ones would fail
+        if (redeclareTopology == null && !queue.IsDeclared) return;
+
         try
         {
+            if (redeclareTopology != null)
+            {
+                await redeclareTopology(cancellationToken);
+                logger.LogWarning("Queue {Queue} was missing and has been re-created with its bindings", queue.Name);
+                return;
+            }
+
             await using var topologyChannel = await connection.CreateChannelAsync(cancellationToken: cancellationToken);
             await topologyChannel.QueueDeclareAsync(
-                queue.Name, queue.IsDurable, queue.IsExclusive, queue.IsAutoDelete, queue.Arguments, cancellationToken: cancellationToken
+                queue.Name, queue.IsDurable, queue.IsExclusive, queue.IsAutoDelete, queue.Arguments.ToAmqpTable(), cancellationToken: cancellationToken
             );
 
             logger.LogWarning(
@@ -274,6 +289,7 @@ exception is OperationInterruptedException { ShutdownReason.ReplyCode: AmqpError
             logger.LogError(exception, "Failed to re-create missing queue {Queue}", queue.Name);
         }
     }
+
     /// <inheritdoc />
     public async Task StopConsumingAsync(CancellationToken cancellationToken = default)
     {

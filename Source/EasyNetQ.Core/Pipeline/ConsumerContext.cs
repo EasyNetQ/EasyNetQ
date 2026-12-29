@@ -45,6 +45,12 @@ public sealed class ConsumerContext : LayerContext, IConsumerView
     public HandlerTable? Handlers { get; set; }
 
     /// <summary>
+    ///     Declares the queue again together with its exchanges and bindings; <see langword="null" /> if the consumer
+    ///     was configured without them
+    /// </summary>
+    internal Func<CancellationToken, Task>? RedeclareTopology { get; set; }
+
+    /// <summary>
     ///     The message pipeline run for every delivery on this consumer
     /// </summary>
     public PipelineStep<ConsumeContext> MessagePipeline { get; set; } = static _ => default;

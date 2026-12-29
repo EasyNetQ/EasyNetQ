@@ -58,6 +58,29 @@ public class TypedPublishPipelineTests
     }
 
     [Fact]
+    public async Task Should_expose_a_message_published_through_pubsub_to_pipeline_steps()
+    {
+        object? messageSeen = null;
+        MessageTypeDescriptor? descriptorSeen = null;
+
+        var pipelineBuilder = new PipelineBuilder<PublishContext>().Use("probe", (context, next) =>
+        {
+            messageSeen = context.Message;
+            descriptorSeen = context.MessageType;
+            return next(context);
+        });
+
+        await using var mockBuilder = new MockBuilder(x => x.AddSingleton(pipelineBuilder));
+
+        var message = new MyMessage { Text = "Hiya!" };
+        await mockBuilder.PubSub.PublishAsync(message, TestContext.Current.CancellationToken);
+
+        messageSeen.Should().BeSameAs(message);
+        descriptorSeen.Should().NotBeNull();
+        descriptorSeen.Type.Should().Be<MyMessage>();
+    }
+
+    [Fact]
     public async Task Should_stamp_delivery_mode_declared_by_the_message_type()
     {
         await using var mockBuilder = new MockBuilder(x => x.AddSingleton<ICorrelationIdGenerationStrategy>(new StaticCorrelationIdGenerationStrategy(correlationId)));
