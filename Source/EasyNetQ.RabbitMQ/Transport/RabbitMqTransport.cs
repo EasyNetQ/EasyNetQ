@@ -294,11 +294,15 @@ internal sealed class RabbitMqTransportConsumer : ITransportConsumer
     private readonly IConsumer consumer;
     private readonly ConsumerLifecycleBridge? lifecycle;
 
+    public bool IsStopped => consumer is Consumer.Consumer { IsStopped: true };
+
     public RabbitMqTransportConsumer(IConsumer consumer, ConsumerLifecycleBridge? lifecycle)
     {
         this.consumer = consumer;
         this.lifecycle = lifecycle;
     }
+
+    public Guid ConsumerId => consumer.Id;
 
     public async ValueTask DisposeAsync()
     {

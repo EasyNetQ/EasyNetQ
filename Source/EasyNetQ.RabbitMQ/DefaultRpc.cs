@@ -6,6 +6,7 @@ using EasyNetQ.Events;
 using EasyNetQ.Internals;
 using EasyNetQ.Persistent;
 using EasyNetQ.Topology;
+using EasyNetQ.Transport;
 using Microsoft.Extensions.Logging;
 
 namespace EasyNetQ;
@@ -23,7 +24,7 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
     private readonly BusOptions configuration;
     readonly IConventions conventions;
     private readonly ICorrelationIdGenerationStrategy correlationIdGenerationStrategy;
-    private readonly IDisposable eventSubscription;
+    private readonly IDisposable[] eventSubscriptions;
     readonly IExchangeDeclareStrategy exchangeDeclareStrategy;
 
     readonly IMessageDeliveryModeStrategy messageDeliveryModeStrategy;
@@ -56,7 +57,11 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
         this.typeNameSerializer = typeNameSerializer;
         this.correlationIdGenerationStrategy = correlationIdGenerationStrategy;
 
-        eventSubscription = eventBus.Subscribe<ConnectionRestoredEvent>(OnConnectionRestored);
+        eventSubscriptions =
+        [
+            eventBus.Subscribe<ConnectionRestoredEvent>(OnConnectionRestored),
+            eventBus.Subscribe<StoppedConsumingEvent>(OnStoppedConsuming)
+        ];
     }
 
     /// <inheritdoc />
@@ -91,10 +96,18 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
         }
 
         var tcs = new TaskCompletionSource<TResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
-        RegisterResponseActions(correlationId, tcs, requestConfiguration.QueueType == QueueType.Quorum, rpcActivity?.Context ?? default);
+        var responseAction = RegisterResponseActions(correlationId, tcs, requestConfiguration.QueueType == QueueType.Quorum, rpcActivity?.Context ?? default);
         using var callback = DisposableAction.Create(DeRegisterResponseActions, correlationId);
 
-        var queueName = await SubscribeToResponseAsync<TRequest, TResponse>(requestConfiguration.QueueType, cts.Token).ConfigureAwait(false);
+        var rpcKey = new RpcKey(requestType, typeof(TResponse));
+        ResponseSubscription responseSubscription;
+        do
+        {
+            responseSubscription = await SubscribeToResponseAsync<TRequest, TResponse>(requestConfiguration.QueueType, cts.Token).ConfigureAwait(false);
+            // From here on the request fails if the response consumer stops. If it stopped before that, the subscription is gone
+            responseAction.Subscription = responseSubscription;
+        } while (!responseSubscriptions.TryGetValue(rpcKey, out var current) || current != responseSubscription);
+
         var routingKey = requestConfiguration.QueueName;
         var expiration = requestConfiguration.Expiration;
         var priority = requestConfiguration.Priority;
@@ -102,7 +115,7 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
         await RequestPublishAsync(
             request,
             routingKey,
-            queueName,
+            responseSubscription.QueueName,
             correlationId,
             expiration,
             priority,
@@ -151,7 +164,8 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
-        eventSubscription.Dispose();
+        foreach (var eventSubscription in eventSubscriptions)
+            eventSubscription.Dispose();
         foreach (var responseSubscription in responseSubscriptions.Values)
             await responseSubscription.Unsubscribe();
     }
@@ -178,10 +192,43 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
             if (!actionEntry.Value.QueueIsDurable)
             {
                 DeRegisterResponseActions(actionEntry.Key);
-                actionEntry.Value.OnFailure();
+                actionEntry.Value.OnFailure("Connection lost while request was in-flight");
             }
         }
         return Task.CompletedTask;
+    }
+
+    // The consumer stops for good without a connection loss when the broker cancels it, or when its channel is closed and
+    // the exclusive queue is gone with it. Nobody receives the responses sent to that queue
+    private async Task OnStoppedConsuming(StoppedConsumingEvent messageEvent)
+    {
+        foreach (var entry in responseSubscriptions)
+        {
+            if (entry.Value.Subscription is not RabbitMqTransportConsumer consumer || consumer.ConsumerId != messageEvent.Consumer.Id)
+                continue;
+
+            await AbandonAsync(entry).ConfigureAwait(false);
+        }
+    }
+
+    private async Task AbandonAsync(KeyValuePair<RpcKey, ResponseSubscription> entry)
+    {
+        // removes this very subscription, not the one that may have replaced it
+        if (!((ICollection<KeyValuePair<RpcKey, ResponseSubscription>>)responseSubscriptions).Remove(entry)) return;
+
+        var subscription = entry.Value;
+        logger.RpcResponseConsumerStopped(subscription.QueueName);
+
+        foreach (var actionEntry in responseActions)
+        {
+            if (actionEntry.Value.Subscription != subscription) continue;
+
+            DeRegisterResponseActions(actionEntry.Key);
+            actionEntry.Value.OnFailure("The consumer of the response queue stopped while request was in-flight");
+        }
+
+        // already stopped, but it still holds its lifecycle event subscriptions
+        await subscription.Unsubscribe().ConfigureAwait(false);
     }
 
     void DeRegisterResponseActions(string correlationId)
@@ -189,7 +236,7 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
         responseActions.TryRemove(correlationId, out _);
     }
 
-    void RegisterResponseActions<TResponse>(string correlationId, TaskCompletionSource<TResponse> tcs, bool queueIsDurable, in ActivityContext requestActivityContext)
+    ResponseAction RegisterResponseActions<TResponse>(string correlationId, TaskCompletionSource<TResponse> tcs, bool queueIsDurable, in ActivityContext requestActivityContext)
     {
         var responseAction = new ResponseAction(
             (properties, body) =>
@@ -210,17 +257,16 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
                 else
                     tcs.TrySetResult((TResponse)body!);
             },
-            () => tcs.TrySetException(
-                new EasyNetQException(
-                    $"Connection lost while request was in-flight. CorrelationId: {correlationId}"
-                )
+            reason => tcs.TrySetException(
+                new EasyNetQException($"{reason}. CorrelationId: {correlationId}")
             ), queueIsDurable, requestActivityContext
         );
 
         responseActions.TryAdd(correlationId, responseAction);
+        return responseAction;
     }
 
-    async Task<string> SubscribeToResponseAsync<TRequest, TResponse>(string? queueType,
+    async Task<ResponseSubscription> SubscribeToResponseAsync<TRequest, TResponse>(string? queueType,
         CancellationToken cancellationToken
     )
     {
@@ -228,14 +274,14 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
         var requestType = typeof(TRequest);
         var rpcKey = new RpcKey(requestType, responseType);
         if (responseSubscriptions.TryGetValue(rpcKey, out var responseSubscription))
-            return responseSubscription.QueueName;
+            return responseSubscription;
 
         logger.RpcSubscribing(requestType, responseType);
 
         using var _ = await responseSubscriptionsLock.AcquireAsync(cancellationToken).ConfigureAwait(false);
 
         if (responseSubscriptions.TryGetValue(rpcKey, out responseSubscription))
-            return responseSubscription.QueueName;
+            return responseSubscription;
         bool queueIsQuorum = queueType == QueueType.Quorum;
         var queue = await advancedBus.QueueDeclareAsync(
             conventions.RpcReturnQueueNamingConvention(responseType),
@@ -270,11 +316,18 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
                 return new ValueTask<AckDecision>(AckDecision.Ack);
             }
         );
-        responseSubscriptions.TryAdd(rpcKey, new ResponseSubscription(queue.Name, subscription, queueIsQuorum));
+        responseSubscription = new ResponseSubscription(queue.Name, subscription, queueIsQuorum);
+        responseSubscriptions.TryAdd(rpcKey, responseSubscription);
+        if (subscription is RabbitMqTransportConsumer { IsStopped: true })
+        {
+            // the event may have been raised before the subscription was added
+            await AbandonAsync(new KeyValuePair<RpcKey, ResponseSubscription>(rpcKey, responseSubscription)).ConfigureAwait(false);
+            throw new EasyNetQException($"The consumer of the response queue {queue.Name} stopped right after it had started");
+        }
 
         logger.RpcSubscriptionCreated(requestType, responseType);
 
-        return queue.Name;
+        return responseSubscription;
     }
 
     async Task RequestPublishAsync<TRequest>(
@@ -291,12 +344,6 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
     )
     {
         var requestType = typeof(TRequest);
-        var exchange = await exchangeDeclareStrategy.DeclareExchangeAsync(
-            conventions.RpcRequestExchangeNamingConvention(requestType),
-            ExchangeType.Direct,
-            cancellationToken
-        ).ConfigureAwait(false);
-
         var properties = new MessageProperties
         {
             ReplyTo = returnQueueName,
@@ -307,8 +354,41 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
             Expiration = expiration == Timeout.InfiniteTimeSpan ? null : expiration
         };
 
-        await advancedBus.PublishAsync(exchange.Name, routingKey, mandatory, publisherConfirms, properties, request, cancellationToken)
-            .ConfigureAwait(false);
+        await PublishToDeclaredExchangeAsync(
+            conventions.RpcRequestExchangeNamingConvention(requestType), routingKey, mandatory, publisherConfirms, properties, request, cancellationToken
+        ).ConfigureAwait(false);
+    }
+
+    private async Task PublishToDeclaredExchangeAsync<T>(
+        string exchangeName,
+        string routingKey,
+        bool? mandatory,
+        bool? publisherConfirms,
+        MessageProperties properties,
+        T body,
+        CancellationToken cancellationToken
+    )
+    {
+        for (var repeated = false; ; repeated = true)
+        {
+            string? sentTo = null;
+            try
+            {
+                var exchange = exchangeName == Exchange.Default.Name
+                    ? Exchange.Default
+                    : await exchangeDeclareStrategy.DeclareExchangeAsync(exchangeName, ExchangeType.Direct, cancellationToken).ConfigureAwait(false);
+                sentTo = exchange.Name;
+                await advancedBus.PublishAsync(exchange.Name, routingKey, mandatory, publisherConfirms, properties, body, cancellationToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+            catch (Exception exception) when (
+                !repeated && MissingExchange.CanPublishAgain(exception, sentTo, publisherConfirms ?? configuration.PublisherConfirms)
+            )
+            {
+                // the next iteration declares the exchange again
+            }
+        }
     }
 
     private async Task<IAsyncDisposable> RespondAsyncInternal<TRequest, TResponse>(
@@ -359,9 +439,8 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
     {
         var replyTo = requestMessage.Properties.ReplyTo ?? throw new EasyNetQException("RPC request has no reply_to property, so there is nowhere to send the response");
         var responseExchangeName = conventions.RpcResponseExchangeNamingConvention(typeof(TResponse));
-        var responseExchange = responseExchangeName == Exchange.Default.Name
-            ? Exchange.Default
-            : await exchangeDeclareStrategy.DeclareExchangeAsync(
+        if (responseExchangeName != Exchange.Default.Name)
+            await exchangeDeclareStrategy.DeclareExchangeAsync(
                 responseExchangeName,
                 ExchangeType.Direct,
                 cancellationToken: cancellationToken
@@ -376,8 +455,8 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
                 CorrelationId = requestMessage.Properties.CorrelationId,
                 DeliveryMode = MessageDeliveryMode.NonPersistent
             };
-            await advancedBus.PublishAsync(
-                responseExchange.Name,
+            await PublishToDeclaredExchangeAsync(
+                responseExchangeName,
                 replyTo,
                 false,
                 null,
@@ -402,8 +481,8 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
                     { ExceptionMessageKey, Encoding.UTF8.GetBytes(exception.Message) }
                 }
             };
-            await advancedBus.PublishAsync<TResponse>(
-                responseExchange.Name,
+            await PublishToDeclaredExchangeAsync<TResponse>(
+                responseExchangeName,
                 replyTo,
                 false,
                 null,
@@ -418,9 +497,11 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
 
     readonly record struct RpcKey(Type RequestType, Type ResponseType);
 
-    readonly struct ResponseAction
+    sealed class ResponseAction
     {
-        public ResponseAction(Action<MessageProperties, object?> onSuccess, Action onFailure, bool queueIsDurable, in ActivityContext requestActivityContext)
+        private volatile ResponseSubscription? subscription;
+
+        public ResponseAction(Action<MessageProperties, object?> onSuccess, Action<string> onFailure, bool queueIsDurable, in ActivityContext requestActivityContext)
         {
             OnSuccess = onSuccess;
             OnFailure = onFailure;
@@ -430,20 +511,32 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
 
         public bool QueueIsDurable { get; }
         public Action<MessageProperties, object?> OnSuccess { get; }
-        public Action OnFailure { get; }
+        public Action<string> OnFailure { get; }
+
+        /// <summary>
+        ///     The subscription the response is expected from; null until the request has one
+        /// </summary>
+        public ResponseSubscription? Subscription
+        {
+            get => subscription;
+            set => subscription = value;
+        }
+
         public ActivityContext RequestActivityContext { get; }
     }
 
-    readonly struct ResponseSubscription
+    sealed class ResponseSubscription
     {
         public ResponseSubscription(string queueName, IAsyncDisposable subscription, bool queueIsDurable)
         {
             QueueIsDurable = queueIsDurable;
             QueueName = queueName;
+            Subscription = subscription;
             Unsubscribe = subscription.DisposeAsync;
         }
         public bool QueueIsDurable { get; }
         public string QueueName { get; }
+        public IAsyncDisposable Subscription { get; }
         public Func<ValueTask> Unsubscribe { get; }
     }
 }

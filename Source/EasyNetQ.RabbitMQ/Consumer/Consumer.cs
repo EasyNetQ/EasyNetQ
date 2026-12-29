@@ -188,6 +188,11 @@ public sealed class Consumer : IConsumer
     /// <inheritdoc />
     public Guid Id { get; } = Guid.NewGuid();
 
+    /// <summary>
+    ///     Set before <see cref="StoppedConsumingEvent" /> is raised: the consumer never consumes again
+    /// </summary>
+    internal bool IsStopped => disposed;
+
     /// <inheritdoc />
     public async Task StartConsumingAsync(CancellationToken cancellationToken = default)
     {
