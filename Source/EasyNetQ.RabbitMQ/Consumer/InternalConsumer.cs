@@ -5,6 +5,7 @@ using EasyNetQ.Topology;
 using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using RabbitMQ.Client.Exceptions;
 
 namespace EasyNetQ.Consumer;
 
@@ -240,6 +241,9 @@ public class InternalConsumer : IInternalConsumer
                     await consumer.DisposeAsync();
                     failedQueues.Add(queue);
                     consumeOutcomeUnknown |= channel.IsOpen;
+                    // Only on a restart: on the first start a missing queue is an error the caller should know about
+                    if (!firstStart && IsQueueNotFound(exception))
+                        await TryRecreateQueueAsync(queue, cancellationToken);
                 }
             }
 
@@ -249,7 +253,27 @@ public class InternalConsumer : IInternalConsumer
             return new InternalConsumerStatus(startedQueues, activeQueues, failedQueues);
         }
     }
+    private static bool IsQueueNotFound(Exception exception) =>
+exception is OperationInterruptedException { ShutdownReason.ReplyCode: AmqpErrorCodes.NotFound } and not AlreadyClosedException;
+    private async Task TryRecreateQueueAsync(Queue queue, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using var topologyChannel = await connection.CreateChannelAsync(cancellationToken: cancellationToken);
+            await topologyChannel.QueueDeclareAsync(
+                queue.Name, queue.IsDurable, queue.IsExclusive, queue.IsAutoDelete, queue.Arguments, cancellationToken: cancellationToken
+            );
 
+            logger.LogWarning(
+                "Queue {Queue} was missing and has been re-created, its bindings are unknown to the consumer and are not restored",
+                queue.Name
+            );
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Failed to re-create missing queue {Queue}", queue.Name);
+        }
+    }
     /// <inheritdoc />
     public async Task StopConsumingAsync(CancellationToken cancellationToken = default)
     {
