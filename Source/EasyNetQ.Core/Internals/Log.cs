@@ -142,6 +142,9 @@ internal static partial class Log
     [LoggerMessage(501, LogLevel.Debug, "Subscription for {RequestType}/{ResponseType} is created")]
     public static partial void RpcSubscriptionCreated(this ILogger logger, Type requestType, Type responseType);
 
+    [LoggerMessage(502, LogLevel.Warning, "The consumer of the response queue {Queue} stopped: requests waiting for a response fail, the next request subscribes to a new queue")]
+    public static partial void RpcResponseConsumerStopped(this ILogger logger, string queue);
+
     #endregion
 
     #region Error strategy (600-699)
