@@ -4,6 +4,7 @@ using EasyNetQ.Topology;
 using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using RabbitMQ.Client.Exceptions;
 
 namespace EasyNetQ.Consumer;
 
@@ -85,6 +86,11 @@ public interface IInternalConsumer : IAsyncDisposable
     ///     Raised when consumer is cancelled
     /// </summary>
     event AsyncEventHandler<InternalConsumerCancelledEventArgs> CancelledAsync;
+    /// <summary>
+    ///     Raised when the consumer's channel shuts down with a channel-level soft error while the connection
+    ///     stays up (connection-level shutdowns are covered by the connection lifecycle events)
+    /// </summary>
+    event AsyncEventHandler<AsyncEventArgs> ChannelFaultedAsync;
 }
 
 /// <inheritdoc />
@@ -103,7 +109,7 @@ public class InternalConsumer : IInternalConsumer
 
     private volatile bool disposed;
     private IChannel channel;
-
+    private bool consumeOutcomeUnknown;
     /// <summary>
     ///     Creates InternalConsumer
     /// </summary>
@@ -132,23 +138,20 @@ public class InternalConsumer : IInternalConsumer
             if (IsChannelClosedWithSoftError(channel))
             {
                 logger.LogInformation("Channel has shutdown with soft error and will be recreated");
-
-                foreach (var consumer in consumers.Values)
-                {
-                    consumer.ConsumerCancelled -= AsyncBasicConsumerOnConsumerCancelled;
-                    await consumer.DisposeAsync();
-                }
-
-                consumers.Clear();
-                await channel.DisposeAsync();
-                channel = null;
+                await DisposeChannelAsync();
             }
-
+            else if (consumeOutcomeUnknown)
+            {
+                logger.LogInformation("Channel will be recreated because the outcome of a failed consume is unknown");
+                await DisposeChannelAsync();
+            }
+            consumeOutcomeUnknown = false;
             if (channel == null)
             {
                 try
                 {
                     channel = await connection.CreateChannelAsync(CreateConsumerChannelOptions(), cancellationToken);
+                    channel.ChannelShutdownAsync += OnChannelShutdownAsync;
                     await channel.BasicQosAsync(0, configuration.PrefetchCount, false, cancellationToken);
                 }
                 catch (Exception exception)
@@ -185,18 +188,17 @@ public class InternalConsumer : IInternalConsumer
                     failedQueues.Add(queue);
                     continue;
                 }
-
+                var consumer = new AsyncBasicConsumer(
+                    services,
+                    logger,
+                    channel,
+                    queue,
+                    perQueueConfiguration.AutoAck,
+                    eventBus,
+                    perQueueConfiguration.ConsumeDelegate
+                );
                 try
                 {
-                    var consumer = new AsyncBasicConsumer(
-                        services,
-                        logger,
-                        channel,
-                        queue,
-                        perQueueConfiguration.AutoAck,
-                        eventBus,
-                        perQueueConfiguration.ConsumeDelegate
-                    );
                     var arguments = perQueueConfiguration.Arguments ?? new Dictionary<string, object>();
                     consumer.ConsumerCancelled += AsyncBasicConsumerOnConsumerCancelled;
                     var consumerTag = await channel.BasicConsumeAsync(
@@ -227,12 +229,56 @@ public class InternalConsumer : IInternalConsumer
                         "Failed to declare consumer on queue {Queue}",
                         queue.Name
                     );
-
+                    consumer.ConsumerCancelled -= AsyncBasicConsumerOnConsumerCancelled;
+                    await consumer.DisposeAsync();
                     failedQueues.Add(queue);
+                    consumeOutcomeUnknown |= channel.IsOpen;
+                    // Only on a restart: on the first start a missing queue is an error the caller should know about
+                    if (!firstStart && IsQueueNotFound(exception))
+                        await TryRecreateQueueAsync(queue, cancellationToken);
                 }
             }
-
+            if (consumeOutcomeUnknown)
+                RaiseChannelFaulted();
             return new InternalConsumerStatus(startedQueues, activeQueues, failedQueues);
+        }
+    }
+    private Task OnChannelShutdownAsync(object sender, ShutdownEventArgs args)
+    {
+        // Detach from the client's event-dispatch loop before restarting: the restart disposes this channel,
+        // which must not happen from inside its own shutdown callback
+        if (!disposed && IsSoftErrorCode(args.ReplyCode) && ChannelFaultedAsync is { } channelFaulted)
+            _ = Task.Run(() => channelFaulted.Invoke(this, new AsyncEventArgs()));
+        if (IsSoftErrorCode(args.ReplyCode))
+            RaiseChannelFaulted();
+        return Task.CompletedTask;
+    }
+    private void RaiseChannelFaulted()
+    {
+        // Detached: the restart disposes the channel, which must not happen from inside its own shutdown callback,
+        // and takes the mutex, which a failed start still holds
+        if (!disposed && ChannelFaultedAsync is { } channelFaulted)
+            _ = Task.Run(() => channelFaulted.Invoke(this, new AsyncEventArgs()));
+    }
+    private static bool IsQueueNotFound(Exception exception) =>
+exception is OperationInterruptedException { ShutdownReason.ReplyCode: AmqpErrorCodes.NotFound } and not AlreadyClosedException;
+    private async Task TryRecreateQueueAsync(Queue queue, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using var topologyChannel = await connection.CreateChannelAsync(cancellationToken: cancellationToken);
+            await topologyChannel.QueueDeclareAsync(
+                queue.Name, queue.IsDurable, queue.IsExclusive, queue.IsAutoDelete, queue.Arguments, cancellationToken: cancellationToken
+            );
+
+            logger.LogWarning(
+                "Queue {Queue} was missing and has been re-created, its bindings are unknown to the consumer and are not restored",
+                queue.Name
+            );
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Failed to re-create missing queue {Queue}", queue.Name);
         }
     }
 
@@ -272,6 +318,8 @@ public class InternalConsumer : IInternalConsumer
 
     /// <inheritdoc />
     public event AsyncEventHandler<InternalConsumerCancelledEventArgs> CancelledAsync;
+    /// <inheritdoc />
+    public event AsyncEventHandler<AsyncEventArgs> ChannelFaultedAsync;
 
     public virtual async ValueTask DisposeAsync()
     {
@@ -281,26 +329,34 @@ public class InternalConsumer : IInternalConsumer
 
         using (await mutex.AcquireAsync())
         {
-            // No basic.cancel here: closing the channel cancels its consumers and requeues their unacked messages at once,
-            // while cancelling first lets a waiting single active consumer take over before those messages are back
+            await DisposeChannelAsync();
+        }
+    }
+    private async Task DisposeChannelAsync()
+    {
+        // No basic.cancel here: closing the channel cancels its consumers and requeues their unacked messages at once,
+        // while cancelling first lets a waiting single active consumer take over before those messages are back
+        foreach (var consumer in consumers.Values)
+        {
+            consumer.ConsumerCancelled -= AsyncBasicConsumerOnConsumerCancelled;
+            await consumer.DisposeAsync();
+        }
+
+        // Closing the channel requeues the messages of the handlers that are still running: another consumer could
+        // get them while they are being handled, and their acks would fail. RabbitMQ.Client waits for these handlers
+        // only after closing the channel, so they are waited for here first. A closed channel has requeued them already
+        if (channel is { IsOpen: true })
+        {
             foreach (var consumer in consumers.Values)
-            {
-                consumer.ConsumerCancelled -= AsyncBasicConsumerOnConsumerCancelled;
-                await consumer.DisposeAsync();
-            }
+                await consumer.WaitForRunningHandlersAsync();
+        }
 
-            // Closing the channel requeues the messages of the handlers that are still running: another consumer could
-            // get them while they are being handled, and their acks would fail. RabbitMQ.Client waits for these handlers
-            // only after closing the channel, so they are waited for here first. A closed channel has requeued them already
-            if (channel is { IsOpen: true })
-            {
-                foreach (var consumer in consumers.Values)
-                    await consumer.WaitForRunningHandlersAsync();
-            }
-
-            consumers.Clear();
-            if (channel != null)
-                await channel.DisposeAsync();
+        consumers.Clear();
+        if (channel != null)
+        {
+            channel.ChannelShutdownAsync -= OnChannelShutdownAsync;
+            await channel.DisposeAsync();
+            channel = null;
         }
     }
 
@@ -363,15 +419,14 @@ public class InternalConsumer : IInternalConsumer
     private static bool IsChannelClosedWithSoftError(IChannel channel)
     {
         var closeReason = channel?.CloseReason;
-        if (closeReason == null) return false;
-
-        return closeReason.ReplyCode switch
-        {
-            AmqpErrorCodes.PreconditionFailed => true,
-            AmqpErrorCodes.ResourceLocked => true,
-            AmqpErrorCodes.AccessRefused => true,
-            AmqpErrorCodes.NotFound => true,
-            _ => false
-        };
+        return closeReason != null && IsSoftErrorCode(closeReason.ReplyCode);
     }
+    private static bool IsSoftErrorCode(ushort replyCode) => replyCode switch
+    {
+        AmqpErrorCodes.PreconditionFailed => true,
+        AmqpErrorCodes.ResourceLocked => true,
+        AmqpErrorCodes.AccessRefused => true,
+        AmqpErrorCodes.NotFound => true,
+        _ => false
+    };
 }

@@ -1,8 +1,10 @@
+using System.Diagnostics;
 using EasyNetQ.Events;
 using EasyNetQ.Internals;
 using EasyNetQ.Persistent;
 using EasyNetQ.Topology;
 using Microsoft.Extensions.Logging;
+using RabbitMQ.Client.Events;
 
 namespace EasyNetQ.Consumer;
 
@@ -121,7 +123,8 @@ public class ConsumerConfiguration
 /// <inheritdoc />
 public sealed class Consumer : IConsumer
 {
-    private static readonly TimeSpan RestartConsumingPeriod = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan RestartConsumingPeriod = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan MinChannelFaultRestartInterval = TimeSpan.FromSeconds(5);
 
     private readonly ConsumerConfiguration configuration;
     private readonly IEventBus eventBus;
@@ -131,6 +134,7 @@ public sealed class Consumer : IConsumer
 
     private volatile IInternalConsumer consumer;
     private volatile bool disposed;
+    private long lastChannelFaultRestartTimestamp;
     /// <summary>
     ///     Creates Consumer
     /// </summary>
@@ -168,6 +172,7 @@ public sealed class Consumer : IConsumer
 
             consumer = internalConsumerFactory.CreateConsumer(configuration);
             consumer.CancelledAsync += InternalConsumerOnCancelledAsync;
+            consumer.ChannelFaultedAsync += InternalConsumerOnChannelFaultedAsync;
         }
 
         var status = await consumer.StartConsumingAsync(cancellationToken: cancellationToken);
@@ -201,6 +206,22 @@ public sealed class Consumer : IConsumer
             await DisposeAsync();
         await Task.CompletedTask;
     }
+    private async Task InternalConsumerOnChannelFaultedAsync(object sender, AsyncEventArgs e)
+    {
+        var last = Interlocked.Read(ref lastChannelFaultRestartTimestamp);
+        var now = Stopwatch.GetTimestamp();
+        if (last != 0 && StopwatchHelper.GetElapsedTime(last, now) < MinChannelFaultRestartInterval) return;
+        if (Interlocked.CompareExchange(ref lastChannelFaultRestartTimestamp, now, last) != last) return;
+
+        try
+        {
+            await RestartConsumingAsync();
+        }
+        catch
+        {
+            // this runs detached from the channel's event loop - nothing above it observes a failure
+        }
+    }
 
     private async Task OnConnectionDisconnected(ConnectionDisconnectedEvent messageEvent)
     {
@@ -213,7 +234,10 @@ public sealed class Consumer : IConsumer
     private async Task OnConnectionRecovered(ConnectionRecoveredEvent messageEvent)
     {
         if (messageEvent.Type != PersistentConnectionType.Consumer) return;
-
+        await RestartConsumingAsync();
+    }
+    private async Task RestartConsumingAsync()
+    {
         var consumerToRestart = consumer;
         if (consumerToRestart == null) return;
 
@@ -248,4 +272,31 @@ public sealed class Consumer : IConsumer
     {
         return status.Active.Count == 0 && status.Failed.Count > 0 && status.Failed.All(x => x.IsExclusive);
     }
+}
+
+internal static class StopwatchHelper
+{
+#if !NET
+    private static readonly double TimestampToTicks = TimeSpan.TicksPerSecond / (double)Stopwatch.Frequency;
+#endif
+
+    /// <summary>
+    ///     Elapsed time since a <see cref="Stopwatch.GetTimestamp" /> value
+    /// </summary>
+    public static TimeSpan GetElapsedTime(long startingTimestamp)
+#if NET
+        => Stopwatch.GetElapsedTime(startingTimestamp);
+#else
+        => GetElapsedTime(startingTimestamp, Stopwatch.GetTimestamp());
+#endif
+
+    /// <summary>
+    ///     Elapsed time between two <see cref="Stopwatch.GetTimestamp" /> values
+    /// </summary>
+    public static TimeSpan GetElapsedTime(long startingTimestamp, long endingTimestamp)
+#if NET
+        => Stopwatch.GetElapsedTime(startingTimestamp, endingTimestamp);
+#else
+        => new((long)((endingTimestamp - startingTimestamp) * TimestampToTicks));
+#endif
 }

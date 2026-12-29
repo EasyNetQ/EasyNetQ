@@ -33,7 +33,7 @@ public class When_a_consumer_is_cancelled_via_soft_error : IAsyncLifetime
         // the consumer learns about it through the channel shutdown notification.
         await mockBuilder.Consumers[0].HandleChannelShutdownAsync(mockBuilder.Consumers[0].Channel, closeReason);
         // Wait for a periodic consumer restart
-        await Task.Delay(TimeSpan.FromSeconds(10));
+        await Task.Delay(TimeSpan.FromSeconds(65));
     }
 
     public async ValueTask DisposeAsync()
