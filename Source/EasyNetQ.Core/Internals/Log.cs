@@ -120,9 +120,6 @@ internal static partial class Log
     [LoggerMessage(407, LogLevel.Debug, "Deleted exchange {Exchange}")]
     public static partial void ExchangeDeleted(this ILogger logger, string exchange);
 
-    [LoggerMessage(412, LogLevel.Warning, "The broker reported a missing exchange: {Reason}. It is declared again on the next publish, but its bindings are not: until subscribers bind their queues again, messages published to it are dropped")]
-    public static partial void ExchangeMissing(this ILogger logger, string reason);
-
     [LoggerMessage(408, LogLevel.Debug, "Bound queue {Queue} to exchange {Exchange} with routing key {RoutingKey} and arguments {Arguments}")]
     public static partial void QueueBound(this ILogger logger, string queue, string exchange, string routingKey, string? arguments);
 
@@ -166,9 +163,6 @@ internal static partial class Log
 
     [LoggerMessage(604, LogLevel.Error, "Failed to publish error message")]
     public static partial void FailedToPublishErrorMessage(this ILogger logger, Exception exception);
-
-    [LoggerMessage(607, LogLevel.Warning, "No queue took the error message published to exchange {Exchange}, declaring the error topology again and publishing to queue {Queue}")]
-    public static partial void ErrorMessageNotRouted(this ILogger logger, Exception exception, string exchange, string queue);
 
     [LoggerMessage(605, LogLevel.Error, "Consume error strategy has failed")]
     public static partial void ConsumeErrorStrategyFailed(this ILogger logger, Exception exception);
