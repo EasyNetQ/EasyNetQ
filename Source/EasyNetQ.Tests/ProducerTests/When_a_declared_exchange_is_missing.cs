@@ -123,8 +123,7 @@ public sealed class When_a_declared_exchange_is_missing
         var exchange = PublishedExchange(mockBuilder);
         var bindChannel = mockBuilder.Channels.Single(c => c.ReceivedCalls().Any(x => x.GetMethodInfo().Name == nameof(IChannel.QueueBindAsync)));
         bindChannel
-            .QueueBindAsync(default!, default!, default!, default, default, default)
-            .ReturnsForAnyArgs(Task.FromException(CreateNotFound(exchange)));
+            .QueueBindAsync(default!, default!, default!, default, default, TestContext.Current.CancellationToken).ReturnsForAnyArgs(Task.FromException(CreateNotFound(exchange)));
 
         await FuturePublishAsync(mockBuilder);
 
