@@ -291,12 +291,6 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
     )
     {
         var requestType = typeof(TRequest);
-        var exchange = await exchangeDeclareStrategy.DeclareExchangeAsync(
-            conventions.RpcRequestExchangeNamingConvention(requestType),
-            ExchangeType.Direct,
-            cancellationToken
-        ).ConfigureAwait(false);
-
         var properties = new MessageProperties
         {
             ReplyTo = returnQueueName,
@@ -307,8 +301,41 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
             Expiration = expiration == Timeout.InfiniteTimeSpan ? null : expiration
         };
 
-        await advancedBus.PublishAsync(exchange.Name, routingKey, mandatory, publisherConfirms, properties, request, cancellationToken)
-            .ConfigureAwait(false);
+        await PublishToDeclaredExchangeAsync(
+            conventions.RpcRequestExchangeNamingConvention(requestType), routingKey, mandatory, publisherConfirms, properties, request, cancellationToken
+        ).ConfigureAwait(false);
+    }
+
+    private async Task PublishToDeclaredExchangeAsync<T>(
+        string exchangeName,
+        string routingKey,
+        bool? mandatory,
+        bool? publisherConfirms,
+        MessageProperties properties,
+        T body,
+        CancellationToken cancellationToken
+    )
+    {
+        for (var repeated = false; ; repeated = true)
+        {
+            string? sentTo = null;
+            try
+            {
+                var exchange = exchangeName == Exchange.Default.Name
+                    ? Exchange.Default
+                    : await exchangeDeclareStrategy.DeclareExchangeAsync(exchangeName, ExchangeType.Direct, cancellationToken).ConfigureAwait(false);
+                sentTo = exchange.Name;
+                await advancedBus.PublishAsync(exchange.Name, routingKey, mandatory, publisherConfirms, properties, body, cancellationToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+            catch (Exception exception) when (
+                !repeated && MissingExchange.CanPublishAgain(exception, sentTo, publisherConfirms ?? configuration.PublisherConfirms)
+            )
+            {
+                // the next iteration declares the exchange again
+            }
+        }
     }
 
     private async Task<IAsyncDisposable> RespondAsyncInternal<TRequest, TResponse>(
@@ -359,9 +386,8 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
     {
         var replyTo = requestMessage.Properties.ReplyTo ?? throw new EasyNetQException("RPC request has no reply_to property, so there is nowhere to send the response");
         var responseExchangeName = conventions.RpcResponseExchangeNamingConvention(typeof(TResponse));
-        var responseExchange = responseExchangeName == Exchange.Default.Name
-            ? Exchange.Default
-            : await exchangeDeclareStrategy.DeclareExchangeAsync(
+        if (responseExchangeName != Exchange.Default.Name)
+            await exchangeDeclareStrategy.DeclareExchangeAsync(
                 responseExchangeName,
                 ExchangeType.Direct,
                 cancellationToken: cancellationToken
@@ -376,8 +402,8 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
                 CorrelationId = requestMessage.Properties.CorrelationId,
                 DeliveryMode = MessageDeliveryMode.NonPersistent
             };
-            await advancedBus.PublishAsync(
-                responseExchange.Name,
+            await PublishToDeclaredExchangeAsync(
+                responseExchangeName,
                 replyTo,
                 false,
                 null,
@@ -402,8 +428,8 @@ public sealed class DefaultRpc : IRpc, IAsyncDisposable
                     { ExceptionMessageKey, Encoding.UTF8.GetBytes(exception.Message) }
                 }
             };
-            await advancedBus.PublishAsync<TResponse>(
-                responseExchange.Name,
+            await PublishToDeclaredExchangeAsync<TResponse>(
+                responseExchangeName,
                 replyTo,
                 false,
                 null,

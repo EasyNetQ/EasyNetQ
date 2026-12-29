@@ -50,28 +50,7 @@ public class DeadLetterExchangeAndMessageTtlScheduler : IScheduler
         configure(publishConfiguration);
 
         var topic = publishConfiguration.Topic;
-        var exchange = await exchangeDeclareStrategy.DeclareExchangeAsync(
-            conventions.ExchangeNamingConvention(typeof(T)),
-            ExchangeType.Topic,
-            cts.Token
-        ).ConfigureAwait(false);
-
         var delayString = delay.ToString(@"dd\_hh\_mm\_ss");
-        var futureExchange = await exchangeDeclareStrategy.DeclareExchangeAsync(
-            $"{conventions.ExchangeNamingConvention(typeof(T))}_{delayString}",
-            ExchangeType.Topic,
-            cts.Token
-        ).ConfigureAwait(false);
-
-        var futureQueue = await advancedBus.QueueDeclareAsync(
-            queue: conventions.QueueNamingConvention(typeof(T), delayString),
-            arguments: new Dictionary<string, object>()
-                .WithMessageTtl(delay)
-                .WithDeadLetterExchange(exchange.Name),
-            cancellationToken: cts.Token
-        ).ConfigureAwait(false);
-
-        await advancedBus.BindAsync(futureExchange, futureQueue, topic, cts.Token).ConfigureAwait(false);
 
         var properties = new MessageProperties
         {
@@ -80,8 +59,46 @@ public class DeadLetterExchangeAndMessageTtlScheduler : IScheduler
             DeliveryMode = messageDeliveryModeStrategy.GetDeliveryMode(typeof(T)),
         };
         var advancedMessage = new Message<T>(message, properties);
-        await advancedBus.PublishAsync(
-            futureExchange.Name, topic, null, publishConfiguration.PublisherConfirms, advancedMessage, cts.Token
-        ).ConfigureAwait(false);
+
+        for (var repeated = false; ; repeated = true)
+        {
+            string? sentTo = null;
+            try
+            {
+                var exchange = await exchangeDeclareStrategy.DeclareExchangeAsync(
+                    conventions.ExchangeNamingConvention(typeof(T)),
+                    ExchangeType.Topic,
+                    cts.Token
+                ).ConfigureAwait(false);
+
+                var futureExchange = await exchangeDeclareStrategy.DeclareExchangeAsync(
+                    $"{conventions.ExchangeNamingConvention(typeof(T))}_{delayString}",
+                    ExchangeType.Topic,
+                    cts.Token
+                ).ConfigureAwait(false);
+
+                var futureQueue = await advancedBus.QueueDeclareAsync(
+                    queue: conventions.QueueNamingConvention(typeof(T), delayString),
+                    arguments: new Dictionary<string, object>()
+                        .WithMessageTtl(delay)
+                        .WithDeadLetterExchange(exchange.Name),
+                    cancellationToken: cts.Token
+                ).ConfigureAwait(false);
+
+                await advancedBus.BindAsync(futureExchange, futureQueue, topic, cts.Token).ConfigureAwait(false);
+
+                sentTo = futureExchange.Name;
+                await advancedBus.PublishAsync(
+                    futureExchange.Name, topic, null, publishConfiguration.PublisherConfirms, advancedMessage, cts.Token
+                ).ConfigureAwait(false);
+                return;
+            }
+            catch (Exception exception) when (
+                !repeated && MissingExchange.CanPublishAgain(exception, sentTo, publishConfiguration.PublisherConfirms ?? configuration.PublisherConfirms)
+            )
+            {
+                // the next iteration declares the exchanges again
+            }
+        }
     }
 }

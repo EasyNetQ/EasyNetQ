@@ -179,6 +179,8 @@ public class PersistentConnection : IPersistentConnection
             logger.ConnectionClosed(type, connection.Endpoint.HostName, connection.Endpoint.Port);
         else
             logger.ConnectionDisconnected(e.Cause as Exception, type, connection.Endpoint.HostName, connection.Endpoint.Port, e.ReplyText);
+        if (type == PersistentConnectionType.Producer)
+            await eventBus.PublishAsync(new DeclaredTopologyLostEvent(null));
         await eventBus.PublishAsync(new ConnectionDisconnectedEvent(type, connection.Endpoint, e.ReplyText));
     }
 
