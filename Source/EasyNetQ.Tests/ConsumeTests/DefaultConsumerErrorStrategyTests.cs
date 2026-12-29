@@ -8,6 +8,7 @@ using EasyNetQ.SystemMessages;
 using EasyNetQ.Tests.Mocking;
 using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
 using RabbitMQ.Client.Exceptions;
 using System.Text;
 using System.Text.Json;
@@ -83,8 +84,78 @@ public class DefaultConsumerErrorStrategyTests
         ShouldPublishError(publishes, exception, handledFrom, handledTo);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Should_redeclare_the_error_topology_and_publish_to_the_error_queue_when_it_was_deleted(bool exchangeDeleted)
+    {
+        using var connection = Substitute.For<IConsumerConnection>();
+        var channel = Substitute.For<IChannel>();
+#pragma warning disable IDISP004
+        connection.CreateChannelAsync(Arg.Any<CreateChannelOptions>(), Arg.Any<CancellationToken>()).Returns(channel);
+#pragma warning restore IDISP004
+        var publishes = new PublishRecorder(channel);
+        var strategy = CreateConsumerErrorStrategy(connection);
+        await HandleErrorAsync(strategy);
+        Exception missing = exchangeDeleted
+            ? new AlreadyClosedException(new ShutdownEventArgs(ShutdownInitiator.Peer, AmqpErrorCodes.NotFound, "no exchange"))
+            : CreateReturnException();
+        SetupPublishResults(channel, ValueTask.FromException(missing), ValueTask.CompletedTask);
+
+        var ackDecision = await HandleErrorAsync(strategy);
+
+        ackDecision.Should().Be(AckDecision.Ack);
+        publishes.Messages.Select(x => (x.Exchange, x.RoutingKey, x.Mandatory)).Should().Equal(
+            ("ErrorExchange_originalRoutingKey", "originalRoutingKey", true),
+            ("ErrorExchange_originalRoutingKey", "originalRoutingKey", true),
+            ("", "EasyNetQ_Default_Error_Queue", true)
+        );
+        publishes.Messages[2].Body.Should().Equal(publishes.Messages[1].Body);
+        CountQueueDeclares(channel).Should().Be(2);
+    }
+
     [Fact]
-    public async Task Should_create_the_error_channel_with_confirms_and_client_side_tracking()
+    public async Task Should_nack_with_requeue_when_the_error_queue_does_not_take_the_message_after_a_redeclare()
+    {
+        using var connection = Substitute.For<IConsumerConnection>();
+        var channel = Substitute.For<IChannel>();
+#pragma warning disable IDISP004
+        connection.CreateChannelAsync(Arg.Any<CreateChannelOptions>(), Arg.Any<CancellationToken>()).Returns(channel);
+#pragma warning restore IDISP004
+        var publishes = new PublishRecorder(channel);
+        SetupPublishResults(channel, ValueTask.FromException(CreateReturnException()), ValueTask.FromException(CreateReturnException()));
+
+        var ackDecision = await HandleErrorAsync(CreateConsumerErrorStrategy(connection));
+
+        ackDecision.Should().Be(AckDecision.NackRequeue);
+        publishes.Messages.Should().HaveCount(2);
+    }
+
+    private static Task<AckDecision> HandleErrorAsync(DefaultConsumeErrorStrategy strategy) => strategy.HandleErrorAsync(
+        CreateConsumerExecutionContext(CreateOriginalMessage()), new Exception("I just threw!"), TestContext.Current.CancellationToken
+    ).AsTask();
+
+    private static PublishReturnException CreateReturnException() => new(1, "returned", "exchange", "routingKey", 312, "NO_ROUTE");
+
+    private static void SetupPublishResults(IChannel channel, params ValueTask[] results)
+    {
+        var next = 0;
+#pragma warning disable CA2012
+        channel.BasicPublishAsync(
+                Arg.Any<string>(), Arg.Any<string>(), Arg.Any<bool>(), Arg.Any<RabbitMQ.Client.BasicProperties>(),
+                Arg.Any<ReadOnlyMemory<byte>>(), Arg.Any<CancellationToken>()
+            )
+            .ReturnsForAnyArgs(_ => results[next++]);
+#pragma warning restore CA2012
+    }
+
+    private static int CountQueueDeclares(IChannel channel)
+        => channel.ReceivedCalls().Count(x => x.GetMethodInfo().Name == nameof(IChannel.QueueDeclareAsync));
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Should_create_the_error_channel_with_confirms_and_client_side_tracking(bool publisherConfirms)
     {
         using var connection = Substitute.For<IConsumerConnection>();
         var channel = Substitute.For<IChannel>();
@@ -93,7 +164,7 @@ public class DefaultConsumerErrorStrategyTests
         connection.CreateChannelAsync(Arg.Do<CreateChannelOptions>(x => createChannelOptions = x), Arg.Any<CancellationToken>())
             .Returns(channel);
 #pragma warning restore IDISP004
-        var strategy = CreateConsumerErrorStrategy(connection, configurePublisherConfirm: true);
+        var strategy = CreateConsumerErrorStrategy(connection, configurePublisherConfirm: publisherConfirms);
 
         await strategy.HandleErrorAsync(
             CreateConsumerExecutionContext(CreateOriginalMessage()), new Exception("I just threw!"), TestContext.Current.CancellationToken
@@ -189,7 +260,7 @@ public class DefaultConsumerErrorStrategyTests
             new PublishedMessage(
                 "ErrorExchange_originalRoutingKey",
                 "originalRoutingKey",
-                false,
+                true,
                 new RabbitMQ.Client.BasicProperties
                 {
                     Type = "EasyNetQ.SystemMessages.Error, EasyNetQ.RabbitMQ",

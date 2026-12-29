@@ -123,7 +123,7 @@ public class When_using_default_consume_error_strategy
             new PublishedMessage(
                 "CustomErrorExchangePrefixName.originalRoutingKey",
                 "originalRoutingKey",
-                false,
+                true,
                 new RabbitMQ.Client.BasicProperties
                 {
                     Type = "EasyNetQ.SystemMessages.Error, EasyNetQ.RabbitMQ",

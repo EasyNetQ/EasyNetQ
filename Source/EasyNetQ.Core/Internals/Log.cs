@@ -161,6 +161,9 @@ internal static partial class Log
     [LoggerMessage(604, LogLevel.Error, "Failed to publish error message")]
     public static partial void FailedToPublishErrorMessage(this ILogger logger, Exception exception);
 
+    [LoggerMessage(607, LogLevel.Warning, "No queue took the error message published to exchange {Exchange}, declaring the error topology again and publishing to queue {Queue}")]
+    public static partial void ErrorMessageNotRouted(this ILogger logger, Exception exception, string exchange, string queue);
+
     [LoggerMessage(605, LogLevel.Error, "Consume error strategy has failed")]
     public static partial void ConsumeErrorStrategyFailed(this ILogger logger, Exception exception);
 

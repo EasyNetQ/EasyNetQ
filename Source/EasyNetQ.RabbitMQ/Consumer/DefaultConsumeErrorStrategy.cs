@@ -23,6 +23,9 @@ namespace EasyNetQ.Consumer;
 /// errors on specific message types.
 ///
 /// Each exchange is bound to the central EasyNetQ error queue.
+///
+/// The failed message is acked only after the broker confirms that a queue took the error message. If the error
+/// queue or exchange was deleted, they are declared again and the error message goes straight to the error queue.
 /// </summary>
 public class DefaultConsumeErrorStrategy : IConsumeErrorStrategy
 {
@@ -31,7 +34,7 @@ public class DefaultConsumeErrorStrategy : IConsumeErrorStrategy
     private readonly PersistentChannelDispatchOptions errorDispatchOptions;
     private readonly IConventions conventions;
     private readonly IErrorMessageSerializer errorMessageSerializer;
-    private readonly ConcurrentDictionary<string, bool> existingErrorExchangesWithQueues = new();
+    private readonly ConcurrentDictionary<ErrorTopology, bool> declaredErrorTopologies = new();
     private readonly IMessageSerializer serializer;
     private readonly MessageTypeDescriptor<Error> errorMessageDescriptor;
     private readonly ConnectionConfiguration configuration;
@@ -69,7 +72,8 @@ public class DefaultConsumeErrorStrategy : IConsumeErrorStrategy
         this.options = options;
         this.logger = logger;
         this.channelDispatcher = channelDispatcher;
-        errorDispatchOptions = new PersistentChannelDispatchOptions("Error", PersistentConnectionType.Consumer, configuration.PublisherConfirms);
+        // always with confirms: without them an error message no queue took is lost, while the failed message is acked
+        errorDispatchOptions = new PersistentChannelDispatchOptions("Error", PersistentConnectionType.Consumer, PublisherConfirms: true);
         this.serializer = serializer;
         errorMessageDescriptor = registry.GetOrAdd<Error>();
         this.conventions = conventions;
@@ -109,28 +113,21 @@ public class DefaultConsumeErrorStrategy : IConsumeErrorStrategy
 
         try
         {
-            // one long-lived channel per bus (with reconnect/retry) instead of a channel per failed message;
-            // with publisher confirms on, the client-side tracking completes BasicPublishAsync only when the
-            // broker confirms - serializing error publishes on this channel is fine at error-path volumes
-            await channelDispatcher.InvokeAsync(
-                async channel =>
-                {
-                    var errorExchange = await DeclareErrorExchangeWithQueueAsync(channel, receivedInfo, cancellationToken);
+            using var message = CreateErrorMessage(receivedInfo, properties, body, exception);
+            var topology = GetErrorTopology(receivedInfo);
 
-                    using var message = CreateErrorMessage(receivedInfo, properties, body, exception);
-
-                    var errorProperties = new BasicProperties
-                    {
-                        Persistent = true,
-                        Type = errorMessageDescriptor.WireName
-                    };
-
-                    await channel.BasicPublishAsync(errorExchange, receivedInfo.RoutingKey, false, errorProperties, message.Memory, cancellationToken).ConfigureAwait(false);
-                    return true;
-                },
-                errorDispatchOptions,
-                cancellationToken
-            ).ConfigureAwait(false);
+            try
+            {
+                await PublishErrorAsync(topology, topology.Exchange, receivedInfo.RoutingKey, message.Memory, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception publishException) when (IsNotRouted(publishException))
+            {
+                logger.ErrorMessageNotRouted(publishException, topology.Exchange, topology.Queue);
+                declaredErrorTopologies.TryRemove(topology, out _);
+                // through the default exchange: a custom ErrorExchangeRoutingKeyConvention can bind the error queue with
+                // a key the error message does not match, and requeueing the failed message would then never end
+                await PublishErrorAsync(topology, "", topology.Queue, message.Memory, cancellationToken).ConfigureAwait(false);
+            }
 
             return AckDecision.Ack;
         }
@@ -160,16 +157,43 @@ public class DefaultConsumeErrorStrategy : IConsumeErrorStrategy
         return new(AckDecision.NackRequeue);
     }
 
-    private async Task DeclareAndBindErrorExchangeWithErrorQueueAsync(
-        IChannel channel,
-        string exchangeName,
-        string exchangeType,
-        string queueName,
-        string? queueType,
-        string routingKey,
-        CancellationToken cancellationToken
+    // The mandatory flag returns a message no queue took; publishing to a missing exchange closes the channel
+    private static bool IsNotRouted(Exception exception) =>
+        exception is PublishReturnException or OperationInterruptedException { ShutdownReason.ReplyCode: AmqpErrorCodes.NotFound };
+
+    private async Task PublishErrorAsync(
+        ErrorTopology topology, string exchange, string routingKey, ReadOnlyMemory<byte> message, CancellationToken cancellationToken
     )
     {
+        // one long-lived channel per bus (with reconnect/retry) instead of a channel per failed message;
+        // the client-side tracking completes BasicPublishAsync only when the broker confirms - serializing
+        // error publishes on this channel is fine at error-path volumes
+        await channelDispatcher.InvokeAsync(
+            async channel =>
+            {
+                if (!declaredErrorTopologies.ContainsKey(topology))
+                {
+                    await DeclareErrorTopologyAsync(channel, topology, cancellationToken).ConfigureAwait(false);
+                    declaredErrorTopologies.TryAdd(topology, true);
+                }
+
+                var errorProperties = new BasicProperties
+                {
+                    Persistent = true,
+                    Type = errorMessageDescriptor.WireName
+                };
+
+                await channel.BasicPublishAsync(exchange, routingKey, true, errorProperties, message, cancellationToken).ConfigureAwait(false);
+                return true;
+            },
+            errorDispatchOptions,
+            cancellationToken
+        ).ConfigureAwait(false);
+    }
+
+    private async Task DeclareErrorTopologyAsync(IChannel channel, ErrorTopology topology, CancellationToken cancellationToken)
+    {
+        var queueType = conventions.ErrorQueueTypeConvention();
         Dictionary<string, object?>? queueArgs = null;
         if (queueType != null)
             queueArgs = new Dictionary<string, object?> { { Argument.QueueType, queueType } };
@@ -180,32 +204,19 @@ public class DefaultConsumeErrorStrategy : IConsumeErrorStrategy
                 queueArgs[argument.Key] = argument.Value;
         }
 
-        await channel.QueueDeclareAsync(queueName, true, false, false, queueArgs, cancellationToken: cancellationToken);
-        await channel.ExchangeDeclareAsync(exchangeName, exchangeType, true, cancellationToken: cancellationToken);
-        await channel.QueueBindAsync(queueName, exchangeName, routingKey, cancellationToken: cancellationToken);
+        await channel.QueueDeclareAsync(topology.Queue, true, false, false, queueArgs, cancellationToken: cancellationToken);
+        await channel.ExchangeDeclareAsync(topology.Exchange, conventions.ErrorExchangeTypeConvention(), true, cancellationToken: cancellationToken);
+        await channel.QueueBindAsync(topology.Queue, topology.Exchange, topology.RoutingKey, cancellationToken: cancellationToken);
     }
 
     private string ErrorExchangeName(MessageReceivedInfo receivedInfo)
         => options.ExchangeName ?? conventions.ErrorExchangeNamingConvention(receivedInfo);
 
-    private async Task<string> DeclareErrorExchangeWithQueueAsync(IChannel channel, MessageReceivedInfo receivedInfo, CancellationToken cancellationToken = default)
-    {
-        var errorExchangeName = ErrorExchangeName(receivedInfo);
-        var errorExchangeType = conventions.ErrorExchangeTypeConvention();
-        var errorQueueName = options.QueueName ?? conventions.ErrorQueueNamingConvention(receivedInfo);
-        var errorQueueType = conventions.ErrorQueueTypeConvention();
-        var routingKey = conventions.ErrorExchangeRoutingKeyConvention(receivedInfo);
-
-        var errorTopologyIdentifier = $"{errorExchangeName}-{errorQueueName}-{routingKey}";
-
-        if (!existingErrorExchangesWithQueues.ContainsKey(errorTopologyIdentifier))
-        {
-            await DeclareAndBindErrorExchangeWithErrorQueueAsync(channel, errorExchangeName, errorExchangeType, errorQueueName, errorQueueType, routingKey, cancellationToken);
-            existingErrorExchangesWithQueues.GetOrAdd(errorTopologyIdentifier, true);
-        }
-
-        return errorExchangeName;
-    }
+    private ErrorTopology GetErrorTopology(MessageReceivedInfo receivedInfo) => new(
+        ErrorExchangeName(receivedInfo),
+        options.QueueName ?? conventions.ErrorQueueNamingConvention(receivedInfo),
+        conventions.ErrorExchangeRoutingKeyConvention(receivedInfo)
+    );
 
     private IMemoryOwner<byte> CreateErrorMessage(
         in MessageReceivedInfo receivedInfo, in MessageProperties properties, byte[] body, Exception exception
@@ -223,4 +234,6 @@ public class DefaultConsumeErrorStrategy : IConsumeErrorStrategy
         );
         return serializer.Serialize(error, errorMessageDescriptor);
     }
+
+    private readonly record struct ErrorTopology(string Exchange, string Queue, string RoutingKey);
 }

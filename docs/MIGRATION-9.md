@@ -275,6 +275,7 @@ Review each one; the right-hand column restores 8.x behavior where that is possi
 | JSON property names when reading | case-sensitive | case-insensitive | pass your own `JsonSerializerOptions` |
 | `byte[]` body on `IAdvancedBus.PublishAsync` | serialized as a base64 JSON string | sent as-is | serialize it yourself |
 | Failed message bodies in logs (event 601) | logged | not logged (error queues often hold personal data); event 600 still logs the failure | `UseRabbitMq(r => r.LogFailedMessageBodies())` |
+| Error queue publish | sent without `mandatory`; confirmed only with `publisherConfirms=true`; a deleted error queue lost the messages | always `mandatory` and confirmed; a deleted error queue or exchange is declared again | none needed |
 | Unknown message type on a consumer | plain `EasyNetQException` before handler matching | `UnknownMessageTypeException` (subclass), logged once per queue and type; or handled by `HandleUnknown` | catch the base type |
 | `[DeliveryMode]` on direct advanced publishes | ignored | stamped | remove the attribute |
 | Topology operations | only channel acquisition honored the timeout | the whole operation honors it | none needed |
